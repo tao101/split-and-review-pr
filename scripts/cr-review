@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# cr-review — run one CodeRabbit review of a layer and print one JSON object on stdout.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: cr-review --base <ref> [--repo-dir <path>] [--timeout <sec>]
+       cr-review --parse-only <events.ndjson> [--cache-dir <dir>] [--base <ref>]
+
+One JSON object on stdout; every human-readable line goes to stderr.
+  --base       ref the layer is reviewed against. CodeRabbit prefers origin/<ref>.
+  --repo-dir   repository to review (default: current directory).
+  --timeout    seconds with no CodeRabbit event before the review is killed (default 180).
+               Heartbeats arrive every 45s, so this is a stall timer, not a total budget.
+  --parse-only replay a recorded NDJSON stream through the parser; spends no quota.
+  --cache-dir  use this review cache directory instead of discovering the newest one.
+
+Exit 0 the review ran (status "completed" or "skipped"), 3 rate limited,
+4 precondition failed, 5 tool or parse error. Read .status, never the exit code alone.
+EOF
+}
+
+BASE=""
+REPO_DIR="."
+TIMEOUT=180
+PARSE_ONLY=""
+CACHE_DIR=""
+CR_PID=""
+TMP=""
+SAVED_BASE_BRANCH=""
+SAVED_BASE_BRANCH_SET=0
+
+warn() { printf '%s\n' "cr-review: $*" >&2; }
+
+# jq builds every payload below, so its absence is answered with a literal.
+if ! command -v jq >/dev/null 2>&1; then
+  printf '%s\n' '{"tool":"coderabbit","status":"error","base":null,"base_sha":null,"reviewed_files":[],"finding_count":0,"quota":{"wait_time":null,"is_pro":null},"findings":[],"error_type":"precondition","error":"jq is not installed"}'
+  exit 4
+fi
+
+emit() { # error_type message exit_code
+  jq -n --arg t "$1" --arg m "$2" --arg b "$BASE" \
+    '{tool:"coderabbit",status:"error",base:(if $b=="" then null else $b end),base_sha:null,
+      reviewed_files:[],finding_count:0,quota:{wait_time:null,is_pro:null},findings:[],
+      error_type:$t,error:$m}'
+  exit "$3"
+}
+
+cleanup() {
+  if [ -n "$CR_PID" ] && kill -0 "$CR_PID" 2>/dev/null; then
+    kill "$CR_PID" 2>/dev/null || true
+  fi
+  # A resolvable --base writes git config coderabbit.baseBranch into the repo; put it back.
+  if [ "$SAVED_BASE_BRANCH_SET" = 1 ]; then
+    git config coderabbit.baseBranch "$SAVED_BASE_BRANCH" 2>/dev/null || true
+  elif [ "$SAVED_BASE_BRANCH_SET" = 2 ]; then
+    git config --unset coderabbit.baseBranch 2>/dev/null || true
+  fi
+  [ -n "$TMP" ] && rm -rf "$TMP"
+  return 0
+}
+trap cleanup EXIT
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base)       BASE="${2-}"; shift 2 || true ;;
+    --repo-dir)   REPO_DIR="${2-}"; shift 2 || true ;;
+    --timeout)    TIMEOUT="${2-}"; shift 2 || true ;;
+    --parse-only) PARSE_ONLY="${2-}"; shift 2 || true ;;
+    --cache-dir)  CACHE_DIR="${2-}"; shift 2 || true ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            usage >&2; emit precondition "unknown argument: $1" 4 ;;
+  esac
+done
+
+case "$TIMEOUT" in
+  ''|*[!0-9]*) emit precondition "--timeout must be a whole number of seconds" 4 ;;
+esac
+[ "$TIMEOUT" -gt 0 ] || emit precondition "--timeout must be greater than zero" 4
+
+TMP=$(mktemp -d)
+NDJSON="$TMP/events.ndjson"
+: >"$NDJSON"
+CR_STDERR="$TMP/cr.stderr"
+: >"$CR_STDERR"
+TIMED_OUT=0
+
+# ---------------------------------------------------------------- run the review
+if [ -n "$PARSE_ONLY" ]; then
+  [ -r "$PARSE_ONLY" ] || emit precondition "--parse-only file is not readable: $PARSE_ONLY" 4
+  cat "$PARSE_ONLY" >"$NDJSON"
+  BASE_SHA=""
+  WORKDIR=""
+else
+  [ -n "$BASE" ] || { usage >&2; emit precondition "--base is required" 4; }
+  [ -d "$REPO_DIR" ] || emit precondition "--repo-dir is not a directory: $REPO_DIR" 4
+  cd "$REPO_DIR"
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || emit precondition "not inside a git work tree: $REPO_DIR" 4
+  WORKDIR=$(git rev-parse --show-toplevel)
+  cd "$WORKDIR"
+
+  CR_BIN=$(command -v coderabbit || true)
+  [ -n "$CR_BIN" ] || emit precondition "the coderabbit CLI is not on PATH" 4
+
+  # Both review CLIs read the working tree. Even with --committed, a dirty tree means the
+  # layer under review is not the layer whose findings come back.
+  DIRTY=$(git status --porcelain --untracked-files=no)
+  if [ -n "$DIRTY" ]; then
+    printf '%s\n' "$DIRTY" >&2
+    emit precondition "the worktree has uncommitted tracked changes; commit or stash them first" 4
+  fi
+
+  # Resolve the base the way CodeRabbit does — origin/<ref> wins over the local branch —
+  # so a base that cannot resolve is caught before it costs a review.
+  BASE_SHA=$(git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" || true)
+  if [ -n "$BASE_SHA" ]; then
+    EFFECTIVE_REF="origin/$BASE"
+    LOCAL_SHA=$(git rev-parse --verify --quiet "refs/heads/$BASE^{commit}" || true)
+    if [ -n "$LOCAL_SHA" ] && [ "$LOCAL_SHA" != "$BASE_SHA" ]; then
+      warn "base '$BASE' resolves to origin/$BASE ($BASE_SHA), not the local branch ($LOCAL_SHA); push the layer or review against a stale base"
+    fi
+  else
+    BASE_SHA=$(git rev-parse --verify --quiet "$BASE^{commit}" || true)
+    EFFECTIVE_REF="$BASE"
+  fi
+  [ -n "$BASE_SHA" ] \
+    || emit precondition "base '$BASE' resolves neither locally nor as origin/$BASE" 4
+  warn "reviewing against $EFFECTIVE_REF ($BASE_SHA)"
+
+  if SAVED_BASE_BRANCH=$(git config --get coderabbit.baseBranch 2>/dev/null); then
+    SAVED_BASE_BRANCH_SET=1
+  else
+    SAVED_BASE_BRANCH=""
+    SAVED_BASE_BRANCH_SET=2
+  fi
+
+  START_MS=$(date +%s%3N)
+
+  mkfifo "$TMP/stream"
+  "$CR_BIN" review --agent --committed --base "$BASE" \
+    >"$TMP/stream" 2>"$CR_STDERR" </dev/null &
+  CR_PID=$!
+  exec 3<"$TMP/stream"
+  while :; do
+    if IFS= read -r -t "$TIMEOUT" line <&3; then
+      printf '%s\n' "$line" >>"$NDJSON"
+    else
+      rc=$?
+      [ -n "$line" ] && printf '%s\n' "$line" >>"$NDJSON"
+      [ "$rc" -gt 128 ] && TIMED_OUT=1
+      break
+    fi
+  done
+  exec 3<&-
+  if [ "$TIMED_OUT" = 1 ]; then
+    warn "no CodeRabbit event for ${TIMEOUT}s; killing the review"
+    kill "$CR_PID" 2>/dev/null || true
+  fi
+  wait "$CR_PID" 2>/dev/null || true
+  CR_PID=""
+fi
+
+# ------------------------------------------------------- locate the metadata cache
+# stdout finding events carry no line numbers and no title. The on-disk cache carries both.
+find_cache_dir() { # start_ms workdir
+  local start_ms="$1" workdir="$2" root="$HOME/.coderabbit/reviews"
+  local best="" best_mt=-1 d name_ms mt_ms wd
+  [ -d "$root" ] || return 0
+  while IFS= read -r d; do
+    name_ms=${d##*/}
+    case "$name_ms" in ''|*[!0-9]*) name_ms=0 ;; esac
+    mt_ms=$(( $(stat -c %Y "$d" 2>/dev/null || stat -f %m "$d") * 1000 ))
+    if [ "$name_ms" -lt "$start_ms" ] && [ "$mt_ms" -lt "$start_ms" ]; then continue; fi
+    # git.json records the directory the review ran in, which separates this run from a
+    # concurrent review of another repository.
+    wd=""
+    if [ -f "$d/git.json" ]; then
+      wd=$(jq -r '.workingDirectory // ""' "$d/git.json" 2>/dev/null || true)
+    fi
+    if [ -n "$wd" ] && [ -n "$workdir" ] && [ "$wd" != "$workdir" ]; then continue; fi
+    if [ "$mt_ms" -gt "$best_mt" ]; then best_mt="$mt_ms"; best="$d"; fi
+  done < <(find "$root" -mindepth 4 -maxdepth 4 -type d -path '*/reviews/*' 2>/dev/null)
+  [ -n "$best" ] && printf '%s\n' "$best"
+  return 0
+}
+
+if [ -z "$CACHE_DIR" ] && [ -z "$PARSE_ONLY" ]; then
+  CACHE_DIR=$(find_cache_dir "$START_MS" "$WORKDIR")
+fi
+
+CACHE_JSON="$TMP/cache.json"
+printf '[]' >"$CACHE_JSON"
+if [ -n "$CACHE_DIR" ] && [ -d "$CACHE_DIR" ]; then
+  shopt -s nullglob
+  cache_files=( "$CACHE_DIR"/*-*-*-*-*.json )
+  shopt -u nullglob
+  if [ ${#cache_files[@]} -gt 0 ]; then
+    jq -s 'map(if type=="array" then .[] else . end) | map(select(type=="object"))' \
+      "${cache_files[@]}" >"$CACHE_JSON" 2>/dev/null || printf '[]' >"$CACHE_JSON"
+  fi
+  warn "metadata cache: $CACHE_DIR"
+else
+  # Findings still ship, with null line anchors, rather than the run failing.
+  warn "no metadata cache found for this run; line numbers and titles will be null"
+fi
+
+# ------------------------------------------------------------------------- parse
+cat >"$TMP/parse.jq" <<'JQ'
+($ev[0]) as $events
+| ($cache[0]) as $cache
+| ($events | map(select(.type == "finding"))) as $raw
+| ($events | map(select(.type == "complete")) | last) as $done
+| ($events | map(select(.type == "error"))) as $errs
+| ($errs | map(select(.errorType == "rate_limit")) | first) as $rl
+| ($errs | first) as $err
+| (reduce $raw[] as $f (
+     {used: [], out: []};
+     ([range(0; ($cache | length))] - .used) as $free
+     | ( [ $free[] | select(($cache[.].fileName == $f.fileName)
+             and ((($f.codegenInstructions // "") | length) > 0)
+             and (($cache[.].codegenInstructions // "") == ($f.codegenInstructions // ""))) ]
+       + [ $free[] | select(($cache[.].fileName == $f.fileName)
+             and ((($f.comment // "") | length) > 0)
+             and (($cache[.].comment // "") == ($f.comment // ""))) ]
+       + [ $free[] | select(($cache[.].fileName == $f.fileName)
+             and ($cache[.].severity == $f.severity)) ]
+       + [ $free[] | select($cache[.].fileName == $f.fileName) ]
+       ) as $hits
+     | ($hits | first) as $i
+     | (if $i == null then null else $cache[$i] end) as $c
+     | {
+         used: (.used + (if $i == null then [] else [$i] end)),
+         out: (.out + [{
+           severity: ($f.severity // $c.severity),
+           is_nitpick: ((($f.severity // $c.severity) == "trivial")
+                        or ((($c.indicatorTypes // []) | index("nitpick")) != null)),
+           file: ($f.fileName // $c.fileName),
+           start_line: ($c.startLine // null),
+           end_line: ($c.endLine // null),
+           title: ($c.title // null),
+           category: ($c.commentCategory // null),
+           body: ((($f.codegenInstructions // "") | select(length > 0))
+                  // ($f.comment // $c.comment // "")),
+           suggestions: ($f.suggestions // $c.suggestions // [])
+         }])
+       }
+   ) | .out) as $findings
+| (if $rl then "rate_limited"
+   elif $err then "error"
+   elif ($done.status == "review_skipped") then "skipped"
+   elif ($done.status == "review_completed") then "completed"
+   else "error" end) as $status
+| (if $rl then "rate_limit"
+   elif $err then ($err.errorType // "unknown")
+   elif $status == "error" then (if $timed_out == 1 then "timeout" else "incomplete" end)
+   else null end) as $etype
+| (if $rl then (($rl.message // "Rate limit exceeded")
+                + (if ($rl.metadata.waitTime // "") != "" then " (retry in \($rl.metadata.waitTime))" else "" end))
+   elif $err then (($err.message // "CodeRabbit reported an error")
+                   + (if (($err.candidates // []) | length) > 0
+                      then " Narrower scopes the CLI suggests (do not run them unread): "
+                           + ($err.candidates | map(.command // "") | join(" | "))
+                      else "" end))
+   elif $status == "error" then
+     (if $timed_out == 1
+      then "no CodeRabbit event for \($timeout)s; the review was killed"
+      else "the event stream ended without a complete event" end)
+   else null end) as $emsg
+| {
+    tool: "coderabbit",
+    status: $status,
+    base: (if $base == "" then null else $base end),
+    base_sha: (if $base_sha == "" then null else $base_sha end),
+    reviewed_files: ($done.reviewedFiles // []),
+    finding_count: ($findings | length),
+    quota: {
+      wait_time: ($rl.metadata.waitTime // null),
+      is_pro: $rl.metadata.isProUser
+    },
+    findings: $findings,
+    error_type: $etype,
+    error: $emsg
+  }
+JQ
+
+if ! jq -s -R '[ splits("\n") | select(length > 0) | (fromjson? // empty) ]' \
+     "$NDJSON" >"$TMP/events.json" 2>"$TMP/jq.err"; then
+  cat "$TMP/jq.err" >&2
+  emit parse "could not read the CodeRabbit event stream" 5
+fi
+
+set +e
+JSON=$(jq -n \
+  --slurpfile ev "$TMP/events.json" \
+  --slurpfile cache "$CACHE_JSON" \
+  --arg base "$BASE" \
+  --arg base_sha "$BASE_SHA" \
+  --argjson timed_out "$TIMED_OUT" \
+  --argjson timeout "$TIMEOUT" \
+  --from-file "$TMP/parse.jq" 2>"$TMP/jq.err")
+JQ_RC=$?
+set -e
+if [ "$JQ_RC" -ne 0 ] || [ -z "$JSON" ]; then
+  cat "$TMP/jq.err" >&2
+  emit parse "could not parse the CodeRabbit event stream" 5
+fi
+
+STATUS=$(printf '%s' "$JSON" | jq -r '.status' 2>/dev/null || true)
+if [ "$STATUS" != "completed" ] && [ "$STATUS" != "skipped" ] && [ -s "$CR_STDERR" ]; then
+  tail -n 20 "$CR_STDERR" >&2
+fi
+
+printf '%s\n' "$JSON"
+case "$STATUS" in
+  completed|skipped) exit 0 ;;
+  rate_limited)      exit 3 ;;
+  *)                 exit 5 ;;
+esac

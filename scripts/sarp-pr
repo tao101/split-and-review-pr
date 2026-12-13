@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# sarp-pr — the trunk PR for the finished feature branch: update the one that exists, else create it.
+#
+#   sarp-pr --state <state.json> --summary-file <md> [--title <text>] [--dry-run]
+#
+# Runs once, after the feature branch has been moved onto the reviewed stack and pushed. It looks for
+# an open PR from the feature branch into trunk:
+#   - found:   the PR keeps its number, title and the text a person wrote; only the section between
+#              the markers below is replaced (or appended the first time). Links, checks and whatever
+#              tracks the PR keep working.
+#   - missing: the PR is created with --title and the composed body. Never a draft, never merged.
+# The body's tables come from state.json — layers, ledger counts, every decision made by policy, the
+# checkpoint decisions, what is still open, the assumptions — so nothing in the PR rests on the
+# orchestrator's memory of the run. The prose (what the change does, how it was verified, anything a
+# reviewer must know) comes from --summary-file, written by the orchestrator from the change model.
+#
+# No session or attribution URL is ever written into a PR (by design); lines carrying one are dropped
+# from the summary file. Exit 0 with status "skipped" when gh is missing, the remote is not GitHub, or
+# the branch is not on the remote — that is reported, never a stop.
+set -euo pipefail
+SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE=""; SUMMARY=""; TITLE=""; DRY=0
+[ "${1-}" = "--help" ] && { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+while [ $# -gt 0 ]; do case "$1" in
+  --state) STATE="$2"; shift 2 ;; --summary-file) SUMMARY="$2"; shift 2 ;; --title) TITLE="$2"; shift 2 ;; --dry-run) DRY=1; shift ;;
+  *) echo "sarp-pr: unknown argument $1" >&2; exit 4 ;; esac; done
+[ -f "$STATE" ] || { echo "sarp-pr: --state <file> required" >&2; exit 4; }
+[ -s "$SUMMARY" ] || { echo "sarp-pr: --summary-file <md> required (what the change does, how it was verified, what to know)" >&2; exit 4; }
+command -v jq >/dev/null || { echo "sarp-pr: jq is required" >&2; exit 4; }
+SS="$SARP_DIR/scripts/sarp-state"
+BEGIN='<!-- split-and-review-pr:begin -->'; END='<!-- split-and-review-pr:end -->'
+
+FEATURE="$(jq -r '.config.feature_branch' "$STATE")"; TRUNK="$(jq -r '.config.trunk' "$STATE")"
+REPO_ROOT="$(jq -r '.config.repo_root // empty' "$STATE")"; [ -n "$REPO_ROOT" ] || REPO_ROOT="$(git rev-parse --show-toplevel)"
+RUN="$(basename "$(dirname "$STATE")")"
+cd "$REPO_ROOT"
+
+skip() { # skip <reason>: not a stop; the report carries it
+  [ "$DRY" -eq 1 ] || "$SS" --state "$STATE" set-config --key trunk_pr --value "$(jq -nc --arg r "$1" '{status:"skipped", reason:$r, at:(now|todate)}')" >/dev/null
+  echo "sarp-pr: trunk PR SKIPPED: $1 — say so in the report; this is never silent" >&2
+  jq -nc --arg r "$1" '{status:"skipped", reason:$r}'; exit 0
+}
+command -v gh >/dev/null || skip "gh is not on PATH; open the PR by hand"
+gh repo view --json nameWithOwner -q .nameWithOwner >/dev/null 2>&1 || skip "origin is not a GitHub repository gh can reach"
+git ls-remote --exit-code --heads origin "$FEATURE" >/dev/null 2>&1 || skip "branch $FEATURE is not on origin (final push skipped or rejected)"
+
+# ── the composed section, from state ─────────────────────────────────────────────────────────────
+SECTION="$(mktemp)"; BODY="$(mktemp)"; trap 'rm -f "$SECTION" "$BODY"' EXIT
+{
+  echo "$BEGIN"
+  # prose from the orchestrator (its own ## Summary / ## Verification / ## What to know), minus any attribution line
+  grep -vE 'claude\.ai/code|chatgpt\.com/codex|Claude-Session|Codex-Session|Co-Authored-By' "$SUMMARY"
+  echo
+  echo "## How to review"
+  echo
+  echo "The branch is one commit per layer, bottom-up; review commit by commit. Each layer was reviewed and fixed in isolation, then the merged whole was reviewed again."
+  echo
+  echo "| # | commit | type | layer | files | lines |"
+  echo "|---|--------|------|-------|-------|-------|"
+  jq -r '.layers[] | "| \(.n) | `\((.head_sha // "")[0:10])` | \(.type // "-") | \(.title // .name // .branch) | \((.files // []) | length) | \(.loc // "-") |"' "$STATE"
+  echo
+  echo "## What the review found"
+  echo
+  jq -r '
+    ([(.ledger // [])[] | select(.layer != "prior")]) as $l | (.rounds // []) as $r     # "prior" = dismissed by an earlier run, not raised by this one
+    | ([(.ledger // [])[] | select(.layer == "prior")]) as $prior
+    | "- Rounds: \($r | length) layer round(s) across \(.layers | length) layer(s); union gate \(.union_gate.rounds // 0) round(s)."
+    , "- Findings raised: \($l | length) (\([$l[] | select(.tool=="gate")] | length) from the test gate). Fixed: \([$l[] | select(.verdict=="fix" and (.fix_commit // "") != "")] | length) (of which P2/P3, batched after convergence: \([$l[] | select(.verdict=="fix" and (.priority=="P2" or .priority=="P3"))] | length)). Declined: \([$l[] | select(.verdict | startswith("decline-"))] | length) (priority \([$l[] | select(.verdict=="decline-priority")] | length), scope \([$l[] | select(.verdict=="decline-scope")] | length), copy \([$l[] | select(.verdict=="decline-copy")] | length), duplicate \([$l[] | select(.verdict=="decline-duplicate")] | length), refuted \([$l[] | select(.verdict=="decline-invalid")] | length), nitpick \([$l[] | select(.verdict=="decline-nitpick")] | length), loop \([$l[] | select(.verdict=="decline-loop")] | length)). Routed: \([$l[] | select(.verdict=="routed")] | length)."
+    , (if ($prior | length) > 0 then "- Dismissed by earlier review runs on this branch and not re-checked: \($prior | length) on record, \([$prior[] | select((.recurrence // 0) > 0)] | length) raised again this run." else empty end)
+    , "- Termination: a layer converges on consecutive clean verified rounds (one if it never needed a fix, two otherwise), then the full test gate once, then one confirmation round; the merged whole follows the same rule. Round cap \(.config.rounds // 60); capped layers: \([.layers[] | select(.status=="capped") | .n] | if length==0 then "none" else map(tostring) | join(", ") end); parked for a person: \([.layers[] | select(.status=="needs-human") | .n] | if length==0 then "none" else map(tostring) | join(", ") end)."
+  ' "$STATE"
+  echo
+  POL="$(jq -r '[.ledger[]? | select(.decided_by=="policy" and (.verdict=="fix" or (.verdict|startswith("decline-")) ) and .verdict!="decline-priority" and .verdict!="decline-scope" and .verdict!="decline-copy")] | length' "$STATE")"
+  echo "## Decisions made by the review loop, not by a person ($POL)"
+  echo
+  if [ "$POL" -gt 0 ]; then
+    echo "Read these once; any you would have decided differently is a one-line follow-up."
+    echo
+    jq -r '.ledger[]? | select(.decided_by=="policy" and (.verdict=="fix" or (.verdict|startswith("decline-"))) and .verdict!="decline-priority" and .verdict!="decline-scope" and .verdict!="decline-copy")
+      | "- `\(.file // "?")\(if .start_line then ":\(.start_line)" else "" end)` — \(.title // "?"): **\(.verdict)**\(if .fix_commit then " in `\(.fix_commit[0:10])`" else "" end). \((.evidence // "") | gsub("\n";" ") | .[0:220])"' "$STATE"
+  else
+    echo "None."
+  fi
+  echo
+  USR="$(jq -r '[.ledger[]? | select(.decided_by=="user")] | length' "$STATE")"
+  if [ "$USR" -gt 0 ]; then
+    echo "## Decisions made at the checkpoint ($USR)"; echo
+    jq -r '.ledger[]? | select(.decided_by=="user") | "- `\(.file // "?")\(if .start_line then ":\(.start_line)" else "" end)` — \(.title // "?"): **\(.verdict)**\(if .fix_commit then " in `\(.fix_commit[0:10])`" else "" end)."' "$STATE"
+    echo
+  fi
+  OPEN="$(jq -r '[.ledger[]? | select(.verdict=="needs-human" or .verdict=="blocked" or (.verdict=="fix-later" and (.fix_commit // "")==""))] | length' "$STATE")"
+  if [ "$OPEN" -gt 0 ]; then
+    echo "## Still open ($OPEN)"; echo
+    jq -r '.ledger[]? | select(.verdict=="needs-human" or .verdict=="blocked" or (.verdict=="fix-later" and (.fix_commit // "")=="")) | "- `\(.file // "?")\(if .start_line then ":\(.start_line)" else "" end)` — \(.title // "?") (\(if .verdict=="fix-later" then "confirmed \(.priority // "P2"), left open when the layer stopped batching" else .verdict end)). \((.evidence // "") | gsub("\n";" ") | .[0:220])"' "$STATE"
+    echo
+    jq -r '.layers[]? | select(.status=="needs-human") | "- Layer \(.n) (`\(.branch // "?")`) is parked: \(.needs_human_reason // "see the ledger")."' "$STATE"
+    echo
+  fi
+  echo "## Assumptions"
+  echo
+  echo "- The layers deploy together as one change; a finding that only matters if a layer shipped alone was not treated as a defect."
+  jq -r '.config.split_invariants[]? | "- Invariant kept across layers: \(.asserts) (layers \(.layers | map(tostring) | join(", ")))."' "$STATE"
+  jq -r '.config.uncertainties[]? | "- Unsettled at split time: \(if type=="string" then . else (.note // .text // tostring) end)"' "$STATE"
+  echo
+  echo "Original tip of the branch before the review: \`$(jq -r '.config.feature_original_sha // "?"' "$STATE" | cut -c1-12)\` (kept as \`$(jq -r '.config.oracle_tag // "?"' "$STATE")\`)."
+  echo "$END"
+} > "$SECTION"
+
+# ── find or create ───────────────────────────────────────────────────────────────────────────────
+EXISTING="$(gh pr list --head "$FEATURE" --base "$TRUNK" --state open --json number,url,title,body --limit 1 2>/dev/null | jq -c '.[0] // empty')"
+if [ -n "$EXISTING" ]; then
+  NUM="$(jq -r .number <<<"$EXISTING")"; URL="$(jq -r .url <<<"$EXISTING")"
+  jq -r '.body // ""' <<<"$EXISTING" > "$BODY"
+  if grep -qF "$BEGIN" "$BODY" && grep -qF "$END" "$BODY"; then
+    # replace only our section; everything a person wrote stays byte for byte
+    python3 - "$BODY" "$SECTION" "$BEGIN" "$END" <<'PY'
+import sys
+body, section, b, e = open(sys.argv[1]).read(), open(sys.argv[2]).read().rstrip("\n"), sys.argv[3], sys.argv[4]
+i, j = body.index(b), body.index(e) + len(e)
+open(sys.argv[1], "w").write(body[:i] + section + body[j:])
+PY
+  else
+    { [ -s "$BODY" ] && { cat "$BODY"; echo; echo; }; cat "$SECTION"; } > "$BODY.new" && mv "$BODY.new" "$BODY"
+  fi
+  if [ "$DRY" -eq 1 ]; then jq -nc --argjson n "$NUM" --arg u "$URL" --arg b "$(cat "$BODY")" '{status:"dry-run", action:"update", number:$n, url:$u, body:$b}'; exit 0; fi
+  gh pr edit "$NUM" --body-file "$BODY" >/dev/null          # title untouched: it is the person's, and what tracks the PR keys on it
+  ACTION=updated
+else
+  [ -n "$TITLE" ] || { echo "sarp-pr: no open PR from $FEATURE into $TRUNK; --title is required to create one" >&2; exit 4; }
+  cp "$SECTION" "$BODY"
+  if [ "$DRY" -eq 1 ]; then jq -nc --arg t "$TITLE" --arg b "$(cat "$BODY")" '{status:"dry-run", action:"create", title:$t, body:$b}'; exit 0; fi
+  URL="$(gh pr create --base "$TRUNK" --head "$FEATURE" --title "$TITLE" --body-file "$BODY")"
+  NUM="$(gh pr view "$URL" --json number -q .number 2>/dev/null || basename "$URL")"
+  ACTION=created
+fi
+"$SS" --state "$STATE" set-config --key trunk_pr --value "$(jq -nc --arg a "$ACTION" --argjson n "${NUM:-0}" --arg u "$URL" '{status:$a, number:$n, url:$u, at:(now|todate)}')" >/dev/null
+jq -nc --arg a "$ACTION" --argjson n "${NUM:-0}" --arg u "$URL" '{status:$a, number:$n, url:$u}'

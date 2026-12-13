@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# sarp-dismissed — the dismissed findings that outlive a run: <checkout>/ai-reviews/<branch>/<context>.md
+#
+#   sarp-dismissed dir    --state <state.json>   -> the branch folder (absolute path)
+#   sarp-dismissed read   --state <state.json>   -> JSON array of every entry saved for this branch
+#   sarp-dismissed export --state <state.json>   -> appends this run's new dismissals; prints {dir, added, total}
+#
+# A finding a run dismissed after checking it (refuted, nitpick, scope creep, an A->B->A loop, or a
+# duplicate of one of those) is written to a Markdown file named after the layer that raised it
+# (`whole-pr.md` for the union gate), in a folder named after the feature branch. The next run on the
+# branch reads the folder (`sarp-state import-dismissed`, run by `set-plan`) and dismisses the same
+# finding again without a verifier. `sarp-state record-round` and `finish` call `export`; nothing here
+# is run by hand.
+#
+# The folder is local: `export` adds `/ai-reviews/` to the repository's `info/exclude`, so the files
+# never reach a diff, a commit or a PR and never make the tree dirty. A branch folder that git tracks
+# is left alone (writing to it would dirty the tree under a running review).
+# Each entry is a few readable lines plus one `<!-- sarp-dismissed {json} -->` line; only that line is
+# read back. Deleting an entry (heading through that line) sends the finding to a verifier again.
+# Not saved: P3 and copy declines (the rule re-applies itself every run) and the mechanical scope
+# declines of sarp-ingest (the next run's diff decides those again).
+# `config.dismissed: false` (`dismissed:off`) turns both the import and the export off;
+# `config.dismissed_dir` renames the folder.
+set -euo pipefail
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+command -v jq >/dev/null || { echo "sarp-dismissed: jq is required" >&2; exit 5; }
+CMD="${1-}"; shift || true
+STATE=""
+while [ $# -gt 0 ]; do case "$1" in
+  --state) STATE="${2-}"; shift 2 ;;
+  *) echo "sarp-dismissed: unknown argument $1" >&2; exit 4 ;; esac; done
+case "$CMD" in dir|read|export) : ;; *) echo "sarp-dismissed: unknown command '$CMD' (--help)" >&2; exit 4 ;; esac
+[ -s "$STATE" ] && jq -e 'type == "object"' "$STATE" >/dev/null 2>&1 || { echo "sarp-dismissed: --state <file> required" >&2; exit 4; }
+
+REPO_ROOT="$(jq -r '.config.repo_root // empty' "$STATE")"
+FEATURE="$(jq -r '.config.feature_branch // empty' "$STATE")"
+BASE="$(jq -r '.config.dismissed_dir // "ai-reviews"' "$STATE")"
+RUN="$(jq -r '.config.run_id // empty' "$STATE")"; [ -n "$RUN" ] || RUN="$(basename "$(cd "$(dirname "$STATE")" && pwd)")"
+# exit 3 = the state cannot name the folder yet (preflight not finished); callers treat it as "nothing to do"
+[ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT" ] && [ -n "$FEATURE" ] || { echo "sarp-dismissed: config.repo_root and config.feature_branch are not set yet" >&2; exit 3; }
+case "$BASE" in ""|/*|*..*) echo "sarp-dismissed: config.dismissed_dir must be a relative path inside the checkout (got '$BASE')" >&2; exit 4 ;; esac
+BASE="${BASE%/}"
+SLUG="$(printf '%s' "$FEATURE" | sed -e 's/[^A-Za-z0-9._-]\{1,\}/-/g' -e 's/^[-.]*//' -e 's/-*$//')"; [ -n "$SLUG" ] || SLUG="branch"
+DIR="$REPO_ROOT/$BASE/$SLUG"
+
+# off = `dismissed:off`; set-config stores it as the string "false", a config file as the boolean
+is_off() { jq -e '(.config.dismissed | tostring | ascii_downcase) | IN("false","off")' "$STATE" >/dev/null 2>&1; }
+
+read_entries() { # every machine line in the branch folder, as one JSON array; a line that does not parse is skipped
+  local f ctx line
+  for f in "$DIR"/*.md; do
+    [ -f "$f" ] || continue
+    ctx="$(basename "$f" .md)"
+    { sed -n 's/^<!-- sarp-dismissed \(.*\) -->[[:space:]]*$/\1/p' "$f" || true; } | while IFS= read -r line; do
+      jq -c --arg ctx "$ctx" 'select(type == "object" and ((.title // "") != "")) | . + {context: $ctx}' <<<"$line" 2>/dev/null || true
+    done
+  done | jq -c -s --arg b "$FEATURE" '[.[] | select((.branch // $b) == $b)]'
+}
+
+ensure_ignored() { # the folder must never show in `git status`: preflight and every review round need a clean tree
+  git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  git -C "$REPO_ROOT" check-ignore -q "$BASE/$SLUG/x.md" 2>/dev/null && return 0
+  local ex; ex="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "$ex")"
+  printf '\n# split-and-review-pr: dismissed review findings, kept locally per branch\n/%s/\n' "$BASE" >> "$ex"
+}
+
+case "$CMD" in
+  dir) printf '%s\n' "$DIR" ;;
+
+  read) if is_off; then echo '[]'; else read_entries; fi ;;
+
+  export)
+    if is_off; then jq -nc '{added: 0, skipped: "dismissed:off"}'; exit 0; fi
+    if [ -n "$(git -C "$REPO_ROOT" ls-files -- "$BASE/$SLUG" 2>/dev/null | head -1)" ]; then
+      echo "sarp-dismissed: $BASE/$SLUG is tracked by git; nothing saved (untrack the folder to keep dismissals between runs)" >&2
+      jq -nc --arg d "$DIR" '{dir: $d, added: 0, skipped: "the folder is tracked by git"}'; exit 0
+    fi
+    EXIST="$(read_entries)"
+    # This run's dismissals that the folder does not hold yet. `dismissed` is the verdict set; a duplicate is
+    # saved when the entry it points at (followed to its end) is itself a dismissal or came from an earlier run.
+    # The two evidence prefixes are the mechanical scope declines written by sarp-ingest: keep them in step.
+    NEW="$(jq -c --argjson exist "$EXIST" --arg branch "$FEATURE" --arg run "$RUN" '
+      (.layers // []) as $layers | (.ledger // []) as $led
+      | def slug: ascii_downcase | gsub("[^a-z0-9]+"; "-") | sub("^-+"; "") | sub("-+$"; "") | .[0:48];
+        def ctx($l): if $l == "union" then "whole-pr"
+          else (($layers | map(select(.n == $l)) | .[0]) as $L
+                | (($L.name // $L.title // "") | tostring | slug | sub("^[0-9]+-"; "")) as $s
+                | (($l | tostring) | if length < 2 then "0" + . else . end) + (if $s == "" then "-layer" else "-" + $s end)) end;
+        def dismissed: (.verdict == "decline-invalid" or .verdict == "decline-nitpick" or .verdict == "decline-loop"
+          or (.verdict == "decline-scope" and (((.evidence // "") | test("^(not this branch.s change:|pre-existing:)")) | not)));
+        def root: reduce range(0; 6) as $i (.;
+          if (.verdict == "decline-duplicate" and ((.duplicate_of // "") != ""))
+          then ((.duplicate_of) as $d | ($led | map(select(.id == $d)) | .[0]) // .) else . end);
+      [ $led[]
+        | select(.layer != "prior" and ((.tool // "") != "gate") and ((.fingerprint // "") != "") and ((.title // .summary // "") != ""))
+        | . as $e | ($e | root) as $r
+        | select(($e | dismissed) or ($e.verdict == "decline-duplicate" and $r.id != $e.id and (($r | dismissed) or $r.layer == "prior")))
+        | select(($e.fingerprint) as $fp | any($exist[]; .fingerprint == $fp) | not)
+        | {fingerprint: $e.fingerprint, branch: $branch, context: ctx($e.layer), file: ($e.file // ""), symbol: ($e.symbol // ""),
+           title: (($e.title // $e.summary) | gsub("\\s+"; " ")), priority: ($e.priority // null), tool: ($e.tool // null),
+           verdict: $e.verdict, kind: $r.verdict, decided_by: ($e.decided_by // null),
+           evidence: (($e.evidence // "") | gsub("\\s+"; " ") | .[0:1200]), body: (($e.body // "") | .[0:400]),
+           same_as: (if $r.id != $e.id then ($r.title // null) else null end), run: $run, dismissed_at: (now | todate)} ]
+      | unique_by(.fingerprint)' "$STATE")"
+    ADDED="$(jq 'length' <<<"$NEW")"
+    if [ "$ADDED" -gt 0 ]; then
+      mkdir -p "$DIR"; ensure_ignored
+      while IFS= read -r c; do
+        [ -n "$c" ] || continue
+        f="$DIR/$c.md"; tmp="$f.tmp.$$"
+        {
+          if [ -f "$f" ]; then cat "$f"; else
+            printf '# Dismissed review findings: %s\n\n' "$c"
+            printf 'Branch `%s`. A reviewer raised each finding below on this part of the change; it was checked and dismissed.\n' "$FEATURE"
+            printf 'The next `split-and-review-pr` run on this branch reads this folder and dismisses the same findings again\n'
+            printf 'without re-checking them. Delete an entry (its heading through its `<!-- sarp-dismissed ... -->` line) to\n'
+            printf 'have that finding reviewed again. The folder is local: git ignores it (`info/exclude`).\n\n'
+          fi
+          jq -r --arg c "$c" '
+            def kindname: {"decline-invalid": "not a real issue (refuted)", "decline-nitpick": "nitpick", "decline-scope": "out of scope (scope creep)",
+                        "decline-loop": "A -> B -> A loop (would undo an earlier fix)", "decline-duplicate": "duplicate"}[.] // .;
+            .[] | select(.context == $c)
+            | "## \(.title)", "",
+              "- Where: `\(.file)`\(if .symbol != "" then " · `\(.symbol)`" else "" end)",
+              "- Raised: \(.priority // "unlabelled") by \(.tool // "a reviewer")",
+              "- Dismissed: \(.dismissed_at[0:10]) as \(.kind | kindname)\(if .verdict == "decline-duplicate" then ", a duplicate of \"\(.same_as // "an earlier dismissal")\"" else "" end)\(if .decided_by then " (decided by \(.decided_by))" else "" end)",
+              "- Why: \(if .evidence == "" then "no evidence recorded" else .evidence end)", "",
+              "<!-- sarp-dismissed \(tojson | gsub("<"; "\\u003c") | gsub(">"; "\\u003e")) -->", ""' <<<"$NEW"
+        } > "$tmp" || { rm -f "$tmp"; echo "sarp-dismissed: could not render $c.md; nothing saved for it" >&2; FAILED=1; continue; }
+        mv -f "$tmp" "$f"
+      done < <(jq -r '[.[].context] | unique | .[]' <<<"$NEW")
+      [ "${FAILED:-0}" -eq 0 ] || exit 1
+    fi
+    jq -nc --arg d "$DIR" --argjson a "$ADDED" --argjson t "$(( $(jq 'length' <<<"$EXIST") + ADDED ))" '{dir: $d, added: $a, total: $t}' ;;
+esac

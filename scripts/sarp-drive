@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# sarp-drive — the self-refilling review driver. Keeps every eligible layer under review, wakes the
+# orchestrator when a round lands, and never needs to be told which layers to run.
+#
+#   sarp-drive --state <state.json> [--parallel <n>] [--wait-max <sec>] [--tick <sec>] [--detach]
+#
+# Run it with run_in_background:true at the START of every orchestrator turn and again after every
+# record-round. It exits the moment any round lands (or a dead one is found), so its exit is the wake;
+# a second instance while one is alive exits at once with {"driver":"already-running"}. Every tick it:
+#
+#   1. adopts in-flight rounds — any launch whose launcher pid is still alive — from a previous driver;
+#      the rounds are its children, they outlive it (verified 2026-09-06: children of an exited
+#      background task keep running, reparented), and the lock/launch files are how they are found;
+#   2. relaunches a launcher that died without a result — at most three times per round. A launcher
+#      leaves round-<r>.launch.exit on every exit path it controls, so "dead pid, exit file" is a
+#      FAILURE (logged with its reason) and "dead pid, no exit file" is a KILL (harness low-memory,
+#      SIGKILL). After the third death the round is recorded VOID through sarp-state, so it can never
+#      count as clean and the layer moves on;
+#   3. launches a round for every ELIGIBLE layer, up to the run's `parallel`: status reviewing/active/
+#      confirming, nothing in flight, no landed round still unadjudicated, no pending ledger entry,
+#      round number under the cap, worktree present and clean. Layers in gating, converged-pending or
+#      needs-human wait on the orchestrator, not on a reviewer;
+#   4. exits when a round lands, printing the launcher's one-line result for each, plus a status line.
+#
+# --detach (automatic when SARP_HARNESS=codex): re-exec under setsid with output in driver.out, so the
+# harness session that started it cannot take its launchers down with it. On 2026-09-08 a Codex run
+# started drivers with --wait-max 40; each exec session's exit killed the child launchers, every round
+# was retried, and the orchestrator ended up launching 49 rounds by hand. Under Codex a --wait-max
+# under 600 is refused for that reason.
+#
+# Why this exists: adjudication is the orchestrator's serial work — read findings, verify, fix, commit
+# — and a real run left four review slots empty for ten to fifteen minutes per wave because the thing
+# that launched rounds was a fixed list that exited when the list was done. Refilling was a rule the
+# orchestrator had to remember, and it regressed. Here refilling is a process, and forgetting is
+# impossible: the orchestrator's only job is to start the driver.
+#
+# What it does NOT do: rebuild upper layers after a lower fix. Layers are reviewed against their own
+# diff; a fix below a layer does not change that diff (patch-id invariant, verified), so upper layers
+# stay eligible. Propagation happens once, after every layer converged; the union gate then reviews
+# the merged whole.
+#
+# driver.log lines carry a level word: launch | died | failed | voided | refused | exit.
+#
+# No errexit: this loop is made of probes that are expected to fail (a pid that is gone, a glob with
+# no match, a layer with no rounds yet). Under set -e the first one killed the driver silently inside
+# a process substitution, before it launched anything. Every real precondition exits explicitly.
+set -uo pipefail
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE=""; PARALLEL=""; WAIT_MAX="${SARP_DRIVE_WAIT:-3600}"; TICK="${SARP_DRIVE_TICK:-10}"; DETACH=0
+ARGS=("$@")
+while [ $# -gt 0 ]; do case "$1" in
+  --state) STATE="$2"; shift 2 ;; --parallel) PARALLEL="$2"; shift 2 ;; --wait-max) WAIT_MAX="$2"; shift 2 ;; --tick) TICK="$2"; shift 2 ;;
+  --detach) DETACH=1; shift ;;
+  *) echo "sarp-drive: unknown argument $1" >&2; exit 4 ;; esac; done
+[ -f "$STATE" ] || { echo "sarp-drive: --state <file> required" >&2; exit 4; }
+command -v jq >/dev/null || { echo "sarp-drive: jq is required" >&2; exit 4; }
+RUN_DIR="$(cd "$(dirname "$STATE")" && pwd)"
+SS="$SARP_DIR/scripts/sarp-state"
+DLOG="$RUN_DIR/driver.log"
+log() { echo "$(date -u +%FT%TZ) $*" >> "$DLOG"; }   # log <level> <text>
+
+if [ "${SARP_HARNESS:-}" = codex ]; then
+  [ "$WAIT_MAX" -ge 600 ] || { echo "sarp-drive: --wait-max $WAIT_MAX is refused under Codex: on 2026-09-08 short-lived drivers took their child launchers down with the exec session, every round was retried and 49 rounds were launched by hand. Use --wait-max 2400 (or more) and poll with wait." >&2; exit 4; }
+  [ "${SARP_DRIVE_DETACHED:-0}" = 1 ] || DETACH=1
+fi
+if [ "$DETACH" -eq 1 ] && [ "${SARP_DRIVE_DETACHED:-0}" != 1 ]; then
+  CLEAN=(); for a in "${ARGS[@]}"; do [ "$a" = --detach ] || CLEAN+=("$a"); done
+  SARP_DRIVE_DETACHED=1 setsid "$0" "${CLEAN[@]}" >>"$RUN_DIR/driver.out" 2>&1 </dev/null &
+  echo "{\"driver\":\"detached\",\"pid\":$!,\"out\":\"$RUN_DIR/driver.out\"}"; exit 0
+fi
+
+[ -n "$PARALLEL" ] || PARALLEL="$(jq -r '.config.parallel // 8' "$STATE")"
+CAP="$(jq -r '.config.rounds // 60' "$STATE")"
+REPO_ROOT="$(jq -r '.config.repo_root // empty' "$STATE")"; [ -n "$REPO_ROOT" ] || REPO_ROOT="$(git rev-parse --show-toplevel)"
+WT_ROOT="$(dirname "$REPO_ROOT")/.sarp-wt-$(basename "$REPO_ROOT")"
+wt_for() { printf '%s/%s' "$WT_ROOT" "$(printf '%s' "$1" | tr '/' '_')"; }
+
+# one driver per run
+DLOCK="$RUN_DIR/driver.lock"
+if [ -e "$DLOCK" ] && kill -0 "$(cat "$DLOCK" 2>/dev/null)" 2>/dev/null; then
+  echo "{\"driver\":\"already-running\",\"pid\":$(cat "$DLOCK")}"; exit 0
+fi
+echo $$ > "$DLOCK"; trap 'rm -f "$DLOCK"' EXIT
+
+START=$(date +%s); MARK="$RUN_DIR/driver.start"; touch "$MARK"   # a landing is a round json written after this
+DSTATE="$RUN_DIR/driver.state.json"; [ -s "$DSTATE" ] && jq -e . "$DSTATE" >/dev/null 2>&1 || echo '{"relaunches":{},"min_free_bump":{}}' > "$DSTATE"
+dget() { jq -r "$1" "$DSTATE"; }
+dset() { local t; t="$(mktemp -p "$RUN_DIR")"; jq "$1" "$DSTATE" > "$t" && mv -f "$t" "$DSTATE"; }
+mem_free_gib() { awk '/^MemFree:/{printf "%.2f", $2/1048576}' /proc/meminfo; }
+
+# in-flight = a launch file whose launcher pid is alive and whose round json does not exist yet
+inflight_layers() {
+  local f pid n r
+  for f in "$RUN_DIR"/rounds/[0-9]*/round-*.launch.pid; do
+    [ -e "$f" ] || continue
+    pid="$(cat "$f" 2>/dev/null || echo 0)"; r="$(basename "$f" .launch.pid)"; r="${r#round-}"
+    n="$(basename "$(dirname "$f")")"
+    [ -e "$(dirname "$f")/round-$r.json" ] && [ ! "$(dirname "$f")/round-$r.json" -ot "$f" ] && continue
+    kill -0 "$pid" 2>/dev/null && echo "$((10#$n))"
+  done | sort -un
+}
+# a launch whose pid died without producing its round json: "<n>\t<r>\tfailed|killed\t<reason>"
+dead_launches() {
+  local f pid r d x
+  for f in "$RUN_DIR"/rounds/[0-9]*/round-*.launch.pid; do
+    [ -e "$f" ] || continue
+    pid="$(cat "$f" 2>/dev/null || echo 0)"; r="$(basename "$f" .launch.pid)"; r="${r#round-}"; d="$(dirname "$f")"
+    [ -e "$d/round-$r.json" ] && [ ! "$d/round-$r.json" -ot "$f" ] && continue
+    kill -0 "$pid" 2>/dev/null && continue
+    x="$d/round-$r.launch.exit"
+    if [ -e "$x" ] && [ ! "$x" -ot "$f" ]; then echo "$((10#$(basename "$d")))	$r	failed	$(jq -r '.reason // "?"' "$x" 2>/dev/null | head -c 160)"
+    else echo "$((10#$(basename "$d")))	$r	killed	no exit file (harness low-memory kill or SIGKILL)"; fi
+  done
+}
+eligible_layers() { # under review, idle, adjudicated, under the cap, clean
+  local n branch st d last_json last_rec wt
+  while IFS=$'\t' read -r n branch st; do
+    case "$st" in converged|converged-pending|capped|blocked|merged|landed|gating|needs-human) continue ;; esac
+    d="$RUN_DIR/rounds/$(printf '%02d' "$n")"
+    grep -qx "$n" <<<"$INFLIGHT" && continue
+    last_json="$(ls "$d"/round-[0-9]*.json 2>/dev/null | sed 's/.*round-\([0-9]*\)\.json/\1/' | sort -n | tail -1 || true)"
+    last_rec="$(jq -r --argjson n "$n" '[.rounds[]? | select(.layer==$n) | .round | tonumber?] | max // 0' "$STATE")"
+    [ -n "$last_json" ] && [ "$last_json" -gt "$last_rec" ] && continue          # landed, not yet adjudicated
+    [ $((last_rec + 1)) -le "$CAP" ] || continue                                  # record-round caps the layer; never launch past it
+    [ "$("$SS" --state "$STATE" pending --layer "$n" 2>/dev/null | jq 'length')" = "0" ] || continue
+    wt="$(wt_for "$branch")"
+    [ -d "$wt" ] || continue                                                       # no worktree: the orchestrator recreates it
+    [ -z "$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null)" ] || continue   # a fixer is mid-edit
+    echo "$n	$((last_rec + 1))"
+  done < <(jq -r '.layers[] | "\(.n)\t\(.branch)\t\(.status // "active")"' "$STATE")
+}
+launch() { # launch <n> <round>
+  local d="$RUN_DIR/rounds/$(printf '%02d' "$1")" bump; mkdir -p "$d"
+  bump="$(dget ".min_free_bump[\"$1\"] // 0")"
+  SARP_MIN_FREE_GIB="$(( ${SARP_MIN_FREE_GIB:-2} + bump ))" \
+    "$SARP_DIR/scripts/sarp-launch-round" --state "$STATE" --layer "$1" --round "$2" > "$d/round-$2.launch" 2>&1 &
+  echo $! > "$d/round-$2.launch.pid"; disown $! 2>/dev/null || true   # no "Killed" job noise on the driver's own output
+  log launch "layer $1 round $2 (pid $!)$([ "$bump" -gt 0 ] && echo " min-free +${bump} GiB")"
+}
+void_round() { # void_round <n> <r> <reason>: the round can never count as clean; the layer moves on
+  local d="$RUN_DIR/rounds/$(printf '%02d' "$1")" out
+  if out="$(jq -nc --argjson r "$2" --arg why "$3" '{round:$r, tree:"", head:"", seconds:0, all_completed:false, status:"voided", reason:$why, reviewers:{}, findings:[]}' \
+             | "$SS" --state "$STATE" record-round --layer "$1" 2>&1)"; then
+    log voided "layer $1 round $2 $3 -> recorded void: $(jq -r '.line // .' <<<"$out" 2>/dev/null | head -c 200)"
+  else
+    log voided "layer $1 round $2 $3 -> could not record ($(head -c 200 <<<"$out")); left for the orchestrator"
+  fi
+  mv -f "$d/round-$2.launch.pid" "$d/round-$2.launch.pid.voided" 2>/dev/null
+  VOIDED_NOW=$((VOIDED_NOW+1))
+}
+VOIDED_NOW=0
+
+while :; do
+  INFLIGHT="$(inflight_layers)"
+  # dead launches: relaunch the same round number, up to three times, then void it
+  while IFS=$'\t' read -r n r kind why; do
+    [ -n "$n" ] || continue
+    c="$(dget ".relaunches[\"$n:$r\"] // 0")"; c=$((c+1)); dset ".relaunches[\"$n:$r\"] = $c"
+    log "$kind" "layer $n round $r launcher died without a result ($why); death $c"
+    if [ "$kind" = killed ] && awk -v f="$(mem_free_gib)" 'BEGIN{exit (f<1)?0:1}'; then
+      dset ".min_free_bump[\"$n\"] = ((.min_free_bump[\"$n\"] // 0) + 1)"
+      log "$kind" "layer $n: MemFree $(mem_free_gib) GiB at detection; next launch waits for one more GiB"
+    fi
+    rm -f "$RUN_DIR/rounds/$(printf '%02d' "$n")/round.lock"
+    if [ "$c" -gt 3 ]; then void_round "$n" "$r" "launcher-died-3x"; else launch "$n" "$r"; fi
+  done < <(dead_launches)
+  INFLIGHT="$(inflight_layers)"
+  # refill up to parallel — not in a tick that voided a round; that tick exits and reports
+  if [ "$VOIDED_NOW" -eq 0 ]; then
+    count="$(grep -c . <<<"$INFLIGHT" || true)"
+    while IFS=$'\t' read -r n r; do
+      [ -n "$n" ] || continue
+      [ "$count" -lt "$PARALLEL" ] || break
+      launch "$n" "$r"; count=$((count+1))
+    done < <(eligible_layers)
+  fi
+  INFLIGHT="$(inflight_layers)"
+  # landings: a round json that was not there when the driver started (or is newer than its launch)
+  LANDED=()
+  for j in "$RUN_DIR"/rounds/[0-9]*/round-[0-9]*.json; do
+    [ -e "$j" ] || continue
+    [ "$j" -nt "$MARK" ] || continue                                             # written before this driver started: already reported
+    lp="${j%.json}.launch.pid"
+    if [ -e "$lp" ] && kill -0 "$(cat "$lp")" 2>/dev/null; then continue; fi   # launcher still finishing (retry/backoff)
+    LANDED+=("$j")
+  done
+  # a voided round is a wake too: the orchestrator must see it before the driver burns the next round on the same failure
+  if [ "${#LANDED[@]}" -gt 0 ] || [ "$VOIDED_NOW" -gt 0 ] || [ $(( $(date +%s) - START )) -ge "$WAIT_MAX" ] || { [ -z "$INFLIGHT" ] && [ -z "$(eligible_layers)" ]; }; then
+    rc=0; voided=$VOIDED_NOW
+    for j in "${LANDED[@]}"; do
+      line="$(tail -n 1 "${j%.json}.launch" 2>/dev/null || true)"
+      jq -e . <<<"$line" >/dev/null 2>&1 || line="$(jq -c '{layer, round, status:(.status // "completed"), reason, all_completed, rate_limited, transient:(.transient // false), findings:(.findings|length), file:"'"$j"'"}' "$j")"
+      echo "$line"
+      if jq -e '(.status // "") == "refused" or .all_completed == false' "$j" >/dev/null 2>&1; then
+        voided=$((voided+1)); log refused "layer $(jq -r .layer "$j") round $(jq -r .round "$j") $(jq -r '.status // "incomplete"' "$j"): $(jq -r '.reason // "reviewer did not complete"' "$j" | head -c 160)"
+      fi
+      jq -e '.rate_limited == true' <<<"$line" >/dev/null 2>&1 && rc=3
+    done
+    awaiting=(); for d in "$RUN_DIR"/rounds/[0-9]*/; do [ -d "$d" ] || continue; n=$((10#$(basename "$d")))
+      lj="$(ls "$d"/round-[0-9]*.json 2>/dev/null | sed 's/.*round-\([0-9]*\)\.json/\1/' | sort -n | tail -1)"; [ -n "$lj" ] || continue
+      lr="$(jq -r --argjson n "$n" '[.rounds[]? | select(.layer==$n) | .round | tonumber?] | max // 0' "$STATE")"
+      [ "$lj" -gt "$lr" ] && awaiting+=("$n"); done
+    waiting_on_orch="$(jq -r '[.layers[] | select((.status // "") | IN("gating","converged-pending","needs-human")) | "L\(.n)=\(.status)"] | join(" ")' "$STATE")"
+    EXIT_OBJ="$(jq -nc --argjson landed "${#LANDED[@]}" --argjson voided "$voided" --arg inflight "$(tr '\n' ' ' <<<"$INFLIGHT")" --arg await "${awaiting[*]-}" \
+          --arg orch "$waiting_on_orch" --argjson secs "$(( $(date +%s) - START ))" --argjson par "$PARALLEL" '
+      ($inflight|split(" ")|map(select(length>0)|tonumber)) as $inf
+      | ($await|split(" ")|map(select(length>0)|tonumber)) as $aw
+      | {driver:"exit", landed:$landed, voided:$voided, in_flight:$inf, awaiting_adjudication:$aw, waiting_on_orchestrator:$orch, parallel:$par, seconds:$secs,
+         next:(if $voided>0 and $landed==0 then "a round was voided after three launcher deaths (driver.log has the reason); fix the cause (memory, slots, worktree), then relaunch sarp-drive"
+               elif $landed>0 then "sarp-ingest the landed rounds, adjudicate in one wave, record-round, relaunch sarp-drive"
+               elif ($inf|length)>0 then "nothing landed within wait-max; relaunch sarp-drive"
+               elif ($aw|length)>0 then "nothing in flight: adjudicate the awaiting rounds, record-round, relaunch sarp-drive"
+               elif ($orch|length)>0 then "nothing to review: layers wait on you (" + $orch + ") — run-checks/gate-result for gating, fixplan for converged-pending; see sarp-state summary"
+               else "nothing in flight, nothing awaiting, nothing eligible: every layer is converged, blocked, capped or needs-human (sarp-state summary); propagate" end)}')"
+    echo "$EXIT_OBJ"; log exit "$EXIT_OBJ"
+    exit $rc
+  fi
+  sleep "$TICK"
+done

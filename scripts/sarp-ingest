@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# sarp-ingest — turn one round file into ledger entries and print ONLY what still needs a verifier.
+#
+#   sarp-ingest --state <state.json> --layer <n> --round <r> [--copy on|off]
+#
+# Order: ledger repeats and reworded duplicates, findings an earlier run on this branch dismissed included
+# (sarp-state add-findings) -> SCOPE (hunk gate) ->
+# priority P3 (unless config.fix_priority is P3) -> copy -> ANCESTRY (git blame against the stack root: pre-existing lines are never this
+# branch's work; lower-layer lines are routed) -> cross-layer routing. Everything is written to the
+# ledger with its verdict; the survivors are printed as compact JSON lines the orchestrator dispatches
+# verifiers for, each carrying `ancestry` so the verifier challenges a computed fact instead of
+# guessing one (2/94 sampled verifiers ran the ancestry test themselves; 86/94 answered "yes").
+# The finding bodies never enter the orchestrator's context unless they survive.
+#
+# SCOPE: only a finding anchored in this branch's own changes is adjudicated. The branch's changes, as
+# of the tree the round reviewed, are the post-image hunks of `git diff stack_root..<round head>` — every
+# line any layer or fix wrote. A finding whose file is not in that diff, or whose cited lines sit more
+# than SCOPE_SLACK lines from any hunk of that file, is about code this branch did not write: it is
+# `decline-scope`, backlog for some other branch, never this run's work, and no verifier is spent on it.
+# Reviewers report pre-existing defects they notice next to the diff; the Claude reviewer follows callees
+# into untouched files. Both are real findings and neither is this branch's.
+set -euo pipefail
+[ "${1-}" = "--help" ] && { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE=""; N=""; R=""; COPY="off"
+while [ $# -gt 0 ]; do case "$1" in
+  --state) STATE="$2"; shift 2 ;; --layer) N="$2"; shift 2 ;; --round) R="$2"; shift 2 ;; --copy) COPY="$2"; shift 2 ;;
+  *) echo "sarp-ingest: unknown argument $1" >&2; exit 4 ;; esac; done
+[ -f "$STATE" ] && [ -n "$N" ] && [ -n "$R" ] || { echo "sarp-ingest: --state, --layer, --round required" >&2; exit 4; }
+RUN_DIR="$(cd "$(dirname "$STATE")" && pwd)"
+if [ "$N" = union ]; then J="$RUN_DIR/rounds/union/round-$R.json"; else J="$RUN_DIR/rounds/$(printf '%02d' "$N")/round-$R.json"; fi
+jq -e . "$J" >/dev/null 2>&1 || { echo "sarp-ingest: no round file $J" >&2; exit 4; }
+SS="$SARP_DIR/scripts/sarp-state"
+FLOOR="$(jq -r '.config.fix_priority // "P2"' "$STATE")"   # P3 = P3 findings are verified and fixed like P2
+COPY_PATH='(\.md$|^docs/|/docs/|locales?/|i18n/|\.pot?$|translations?/)'
+COPY_TEXT='(wording|typo|grammar|\bcopy\b|label text|message text|docstring|comment|README|translation|placeholder text|rename .* string)'
+# A P3-floor run fixes a code comment or docstring that misleads (a P3, steered so in codex-review); copy is
+# then only prose a person reads: labels, messages, docs pages, translations.
+if [ "$FLOOR" = P3 ]; then COPY_TEXT='(wording|typo|grammar|\bcopy\b|label text|message text|README|translation|placeholder text|rename .* string)'; fi
+SCOPE_SLACK="${SARP_SCOPE_SLACK:-10}"   # lines of tolerance around a hunk: reviewers anchor on the signature above a changed body
+
+# The branch's changes as of the reviewed tree: "file<TAB>first<TAB>last" per post-image hunk. Refs are
+# shared by every checkout of the repository, so the run checkout is only a place to run git from.
+REPO_ROOT="$(jq -r '.config.repo_root // empty' "$STATE")"; [ -n "$REPO_ROOT" ] || REPO_ROOT="$(git rev-parse --show-toplevel)"
+ROOT_SHA="$(jq -r '.config.stack_root_sha // .config.integration_branch // empty' "$STATE")"
+HEAD_SHA="$(jq -r '.head // empty' "$J")"
+HUNKS=""; SCOPE_ON=0
+if [ -n "$ROOT_SHA" ] && [ -n "$HEAD_SHA" ] && git -C "$REPO_ROOT" rev-parse -q --verify "$ROOT_SHA^{commit}" >/dev/null 2>&1 \
+   && git -C "$REPO_ROOT" rev-parse -q --verify "$HEAD_SHA^{commit}" >/dev/null 2>&1; then
+  SCOPE_ON=1
+  HUNKS="$(git -C "$REPO_ROOT" diff -U0 --no-color --diff-filter=ACMR "$ROOT_SHA" "$HEAD_SHA" \
+    | awk '/^\+\+\+ b\//{f=substr($0,7)} /^@@/{split($3,a,/[+,]/); s=a[2]; n=(a[3]==""?1:a[3]); if(n>0) print f"\t"s"\t"s+n-1}')"
+else
+  echo "sarp-ingest: scope gate OFF for this round (stack root or reviewed head unresolvable); every finding reaches the later gates" >&2
+fi
+in_scope() { # in_scope <file> <start> <end>  -> 0 when the finding touches lines this branch wrote
+  local f="${1#./}" s="$2" e="$3"
+  [ "$SCOPE_ON" -eq 1 ] || return 0
+  [ -n "$f" ] || return 0                              # no file cited: nothing to test against; the verifier decides
+  [ -n "$e" ] && [ "$e" != null ] || e="$s"
+  awk -F'\t' -v f="$f" -v s="$s" -v e="$e" -v k="$SCOPE_SLACK" '
+    $1==f { if (s=="" || s=="null") { ok=1; exit }
+            if (s-k <= $3 && e+k >= $2) { ok=1; exit } }
+    END { exit ok?0:1 }' <<<"$HUNKS"
+}
+
+# A refused or voided round has nothing to ingest; say so and leave the ledger alone.
+if [ "$(jq -r '.status // "completed"' "$J")" = refused ]; then
+  echo "sarp-ingest: layer $N round $R was refused ($(jq -r '.reason // "?"' "$J")); nothing ingested" >&2; exit 0
+fi
+# ledger everything through sarp-state (priority normalised there, repeats and reworded duplicates flagged)
+ADDED="$("$SS" --state "$STATE" add-findings --layer "$N" --round "$R" --from-round "$J")"
+
+# ANCESTRY: who wrote the cited line, as of the reviewed head. The finding-verifier prompt's own test,
+# run once here by machine instead of (mostly not) by each verifier.
+if [ "$N" = union ]; then LAYER_BASE="$(jq -r '.union.base // .config.stack_root_sha // empty' "$STATE")"
+else LAYER_BASE="$(jq -r --argjson n "$N" '.layers[] | select(.n==$n) | .base // empty' "$STATE")"; fi
+ancestry() { # ancestry <file> <line> -> this-layer | lower-layer | pre-existing | unknown
+  local f="${1#./}" l="$2" sha
+  [ "$SCOPE_ON" -eq 1 ] && [ -n "$f" ] && [ -n "$l" ] && [ "$l" != null ] || { echo unknown; return; }
+  sha="$(git -C "$REPO_ROOT" blame -L "$l,$l" --porcelain "$HEAD_SHA" -- "$f" 2>/dev/null | head -1 | cut -d' ' -f1)"
+  [ -n "$sha" ] || { echo unknown; return; }
+  if git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$ROOT_SHA" 2>/dev/null; then echo pre-existing
+  elif [ -n "$LAYER_BASE" ] && git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$LAYER_BASE" 2>/dev/null; then echo lower-layer
+  else echo this-layer; fi
+}
+
+# verdicts for the mechanical rules; print survivors
+n_scope=0; n_pri=0; n_copy=0; n_routed=0; n_out=0; n_dup=0; n_reopen=0; n_prior=0
+while IFS= read -r f; do
+  id="$(jq -r .id <<<"$f")"; rep="$(jq -r .repeat <<<"$f")"
+  if [ "$rep" = "true" ]; then                          # already adjudicated; recurrence bumped by add-findings
+    case "$(jq -r '.duplicate_of // .id' <<<"$f")" in D-*) n_prior=$((n_prior+1)) ;; esac   # D-NNN = dismissed by an earlier run on this branch
+    n_dup=$((n_dup+1)); echo "sarp-ingest: dup-of $(jq -r '.duplicate_of // .id' <<<"$f") ($(jq -r '.verdict' <<<"$f")): $(jq -r '.title // ""' <<<"$f" | head -c 80)" >&2; continue; fi
+  [ "$(jq -r '.reopened // false' <<<"$f")" = true ] && n_reopen=$((n_reopen+1))
+  p="$(jq -r '.priority // "none"' <<<"$f")"; file="$(jq -r '.file // ""' <<<"$f")"
+  sl="$(jq -r '.start_line // ""' <<<"$f")"; el="$(jq -r '.end_line // ""' <<<"$f")"
+  title="$(jq -r '.title // ""' <<<"$f")"; body="$(jq -r '.body // ""' <<<"$f")"; cross="$(jq -r '.cross_layer // false' <<<"$f")"
+  # The evidence of the two mechanical scope declines below starts "not this branch's change:" / "pre-existing:".
+  # sarp-dismissed keys on those prefixes to keep them out of ai-reviews/ (the next run's diff decides them again).
+  if ! in_scope "$file" "$sl" "$el"; then
+    "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-scope --decided-by policy \
+      --evidence "not this branch's change: $file:${sl:-?}-${el:-?} is outside the hunks of ${ROOT_SHA:0:12}..${HEAD_SHA:0:12} (slack $SCOPE_SLACK)" >/dev/null
+    n_scope=$((n_scope+1)); continue; fi
+  if [ "$p" = "P3" ] && [ "$FLOOR" != P3 ]; then          # a P2-floor run verifies P0-P2 only; a P3-floor run (the default) verifies P3 too
+    "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-priority --evidence "reviewer label $p" >/dev/null; n_pri=$((n_pri+1)); continue; fi
+  if [ "$COPY" != "on" ] && { printf '%s' "$file" | grep -qiE "$COPY_PATH" || printf '%s' "$title" | grep -qiE "$COPY_TEXT"; }; then
+    "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-copy --evidence "copy by path/phrase" >/dev/null; n_copy=$((n_copy+1)); continue; fi
+  anc="$(ancestry "$file" "$sl")"
+  if [ "$anc" = pre-existing ] && [ "$p" != P0 ] && [ "$p" != P1 ]; then   # a P0/P1 the branch exposes on an old line still gets a verifier
+    "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-scope --decided-by policy \
+      --evidence "pre-existing: $file:${sl:-?} was last written before the stack root ${ROOT_SHA:0:12} (git blame at ${HEAD_SHA:0:12})" >/dev/null
+    n_scope=$((n_scope+1)); continue; fi
+  if [ "$cross" = "true" ] || [ "$anc" = lower-layer ]; then
+    "$SS" --state "$STATE" set-verdict --id "$id" --verdict routed --decided-by policy --evidence "belongs to a lower layer (ancestry: $anc, cross_layer: $cross)" >/dev/null; n_routed=$((n_routed+1)); continue; fi
+  "$SS" --state "$STATE" annotate --id "$id" --key ancestry --value "$anc" >/dev/null
+  # fix_history: what this run already fixed on the same file, newest last, so the verifier can tell a finding
+  # that would undo one of those fixes (an A->B->A loop) from a new defect.
+  hist="$(jq -c --arg f "$file" --arg id "$id" '[.ledger[] | select((.file // "") == $f and $f != "" and .id != $id and (.verdict == "fix" or .verdict == "pending") and (.fix_commit // "") != "")
+            | {id, title: ((.title // "") | .[0:120]), fix_commit: (.fix_commit | .[0:12]), fix_subject: (.fix_subject // "")}] | .[-6:]' "$STATE" 2>/dev/null || echo '[]')"
+  jq -c --arg a "$anc" --argjson h "${hist:-[]}" '{id, file, symbol, title, priority, tool, ancestry:$a, reopened:(.reopened // false), similar:(.similar // []), fix_history:$h}' <<<"$f"; n_out=$((n_out+1))
+done < <(printf '%s' "$ADDED" | jq -c '.[]')
+echo "sarp-ingest: layer $N round $R: $(printf '%s' "$ADDED" | jq 'length') raw, dup=$n_dup (dismissed by an earlier run: $n_prior) reopened=$n_reopen scope=$n_scope priority=$n_pri copy=$n_copy routed=$n_routed, to verify: $n_out, pending now: $("$SS" --state "$STATE" pending --layer "$N" | jq 'length')" >&2

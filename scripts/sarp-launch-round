@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+
+# --- portability: /proc/meminfo is Linux-only. On Darwin emit the two lines the floor reads,
+# --- in kB, from vm_stat. macOS keeps "free" near zero by design, so both MemFree and
+# --- MemAvailable map to free+inactive+speculative+purgeable (what Activity Monitor calls
+# --- available); the 2/4 GiB floor then means the same thing it means on Linux.
+sarp_meminfo() {
+  if [ -r /proc/meminfo ]; then cat /proc/meminfo; return; fi
+  vm_stat 2>/dev/null | awk '
+    /page size of/ { for (i=1;i<=NF;i++) if ($i=="of") { ps=$(i+1); break } }
+    /^Pages free:/        { f=$3+0 }
+    /^Pages inactive:/    { in_=$3+0 }
+    /^Pages speculative:/ { sp=$3+0 }
+    /^Pages purgeable:/   { pu=$3+0 }
+    END { if (ps=="") ps=4096; kb=(f+in_+sp+pu)*ps/1024
+          printf "MemFree:       %d kB\nMemAvailable:  %d kB\n", kb, kb }'
+}
+
+# sarp-launch-round — one review round for one layer, from its worktree, with a one-line result.
+#
+#   sarp-launch-round --state <state.json> --layer <n> --round <r> [--reviewers codex] [--timeout 2400]
+#                     [--slots <n>] [--min-free-gib 2] [--min-avail-gib 4] [--attempts 5] [--wait 10800]
+#   sarp-launch-round --state <state.json> --recover        # after a context restart: relaunch dead rounds
+#
+# Resolves the layer's branch and base from state, its worktree from sarp-worktrees' layout, runs
+# sarp-review-round there, and prints ONE compact line. The full round JSON stays on disk under
+# <run-dir>/rounds/<NN>/round-<r>.json; the orchestrator never needs to read it whole. Designed for
+# run_in_background: true. A 24-layer run improvised exactly this script on the fly, and the
+# improvised version cost time and bugs; this is the bundled one.
+#
+# SEVERAL RUNS MAY SHARE THIS MACHINE AND THIS SUBSCRIPTION. They coordinate here and nowhere else:
+#
+#  - A machine-wide slot semaphore: files 0..N-1 under $XDG_RUNTIME_DIR/split-and-review/slots, each
+#    flock'd while a review runs. N is the run's `parallel` (SARP_SLOTS / --slots override), and every
+#    run on the host draws from the SAME files, so two runs at 8 hold 8 reviews between them, not 16.
+#    A slot is held for the review only and released while backing off; a dead process drops its lock.
+#  - A free-memory floor. The harness kills a background task "because the system is running low on
+#    memory" when os.freemem() falls under 1 GiB (bundle flag tengu_bg_low_mem_mb, default 1024). A real
+#    run (2026-09-05) lost five rounds that way while another run's eight reviews and a test suite held
+#    the RAM; each kill costs a whole round, waiting costs minutes. No round starts until MemFree and
+#    MemAvailable are above the floor.
+#  - Transient failures — a 429 from the shared window's concurrency cap, an overloaded upstream, a
+#    dropped stream — come back from sarp-review-round as exit 6 and are retried HERE, on the same round
+#    number, with exponential backoff (60s, 120s, ... capped at 600s, 5 attempts). The orchestrator sees
+#    one line when it is over; it never sees a throttle, never waits on one, never asks about one.
+#
+# Only a CONFIRMED exhausted window (`rate_limited`, exit 3) reaches the orchestrator as a stop.
+set -euo pipefail
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE=""; N=""; R=""; REVIEWERS=""; TIMEOUT=2400; RECOVER=0
+SLOTS="${SARP_SLOTS:-}"; MIN_FREE="${SARP_MIN_FREE_GIB:-2}"; MIN_AVAIL="${SARP_MIN_AVAIL_GIB:-4}"
+ATTEMPTS="${SARP_ATTEMPTS:-5}"; WAIT="${SARP_WAIT:-10800}"
+while [ $# -gt 0 ]; do case "$1" in
+  --state) STATE="$2"; shift 2 ;; --layer) N="$2"; shift 2 ;; --round) R="$2"; shift 2 ;;
+  --reviewers) REVIEWERS="$2"; shift 2 ;; --timeout) TIMEOUT="$2"; shift 2 ;; --recover) RECOVER=1; shift ;;
+  --slots) SLOTS="$2"; shift 2 ;; --min-free-gib) MIN_FREE="$2"; shift 2 ;; --min-avail-gib) MIN_AVAIL="$2"; shift 2 ;;
+  --attempts) ATTEMPTS="$2"; shift 2 ;; --wait) WAIT="$2"; shift 2 ;;
+  *) echo "sarp-launch-round: unknown argument $1" >&2; exit 4 ;; esac; done
+[ -f "$STATE" ] || { echo "sarp-launch-round: --state <file> required" >&2; exit 4; }
+RUN_DIR="$(cd "$(dirname "$STATE")" && pwd)"
+# The run checkout comes from state, never from the cwd: a drifted cwd must not move the worktree root.
+MAIN="$(jq -r '.config.repo_root // empty' "$STATE")"
+[ -n "$MAIN" ] || MAIN="$(git rev-parse --show-toplevel)"
+WT_ROOT="$(dirname "$MAIN")/.sarp-wt-$(basename "$MAIN")"
+[ -n "$REVIEWERS" ] || REVIEWERS="$(jq -r '.config.reviewers // ["codex"] | join(",")' "$STATE")"
+[ -n "$SLOTS" ] || SLOTS="$(jq -r '.config.parallel // 8' "$STATE")"
+SLOT_DIR="${XDG_RUNTIME_DIR:-/tmp}/split-and-review/slots"; mkdir -p "$SLOT_DIR"
+
+wt_for() { printf '%s/%s' "$WT_ROOT" "$(printf '%s' "$1" | tr '/' '_')"; }
+mem_gib() { awk -v k="$1" '$1==k":" {printf "%.2f", $2/1048576}' <(sarp_meminfo); }
+mem_ok()  { awk -v f="$MIN_FREE" -v a="$MIN_AVAIL" '/^MemFree:/{mf=$2/1048576} /^MemAvailable:/{ma=$2/1048576} END{exit (mf>=f && ma>=a)?0:1}' <(sarp_meminfo); }
+slots_held() { local i n=0; for ((i=0;i<SLOTS;i++)); do [ -e "$SLOT_DIR/$i" ] || continue; flock -n "$SLOT_DIR/$i" true 2>/dev/null || n=$((n+1)); done; echo "$n"; }
+
+if [ "$RECOVER" -eq 1 ]; then
+  # A compaction, a restart, or the harness's low-memory kill ends background rounds. Any lock whose
+  # pid is dead is a dead round: report it so the caller relaunches with the same round number; a
+  # finished round has its JSON. The last line says whether relaunching now would just be killed again.
+  for lock in "$RUN_DIR"/rounds/*/round.lock; do
+    [ -e "$lock" ] || continue
+    d="$(dirname "$lock")"; pid="$(cat "$lock" 2>/dev/null || echo 0)"
+    if kill -0 "$pid" 2>/dev/null; then echo "alive	$(basename "$d")	pid=$pid"
+    else rm -f "$lock"; last="$(ls "$d"/round-*.json 2>/dev/null | sort -V | tail -1)"
+         echo "dead	$(basename "$d")	last_complete=$(basename "${last:-none}")	relaunch_needed=yes"; fi
+  done
+  echo "machine	slots_held=$(slots_held)/$SLOTS	mem_free_gib=$(mem_gib MemFree)	mem_avail_gib=$(mem_gib MemAvailable)	launch_ok=$(mem_ok && echo yes || echo "no (waits for free>=${MIN_FREE} avail>=${MIN_AVAIL})")"
+  exit 0
+fi
+
+[ -n "$N" ] && [ -n "$R" ] || { echo "sarp-launch-round: --layer and --round required" >&2; exit 4; }
+LAYER="$(jq -r --argjson n "$N" '.layers[] | select(.n==$n) | .branch' "$STATE")"
+BASE="$(jq -r --argjson n "$N" '.layers[] | select(.n==$n) | .base' "$STATE")"
+[ -n "$LAYER" ] && [ "$LAYER" != null ] || { echo "sarp-launch-round: no layer $N in state" >&2; exit 4; }
+WT="$(wt_for "$LAYER")"
+OUT="$RUN_DIR/rounds/$(printf '%02d' "$N")"; mkdir -p "$OUT"
+LOG="$OUT/round-$R.attempts"
+note() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
+# Every exit path leaves round-<R>.launch.exit = {rc, attempts, reason}. A kill (harness low-memory,
+# SIGKILL) cannot write it, so the driver reads "dead pid + no exit file" as killed, and "exit file
+# present + no round json" as failed — two different things that used to look identical.
+attempt=0; EXIT_REASON=""
+write_exit() { local rc=$?; [ -n "$EXIT_REASON" ] || EXIT_REASON="exit $rc"
+  jq -nc --argjson rc "$rc" --argjson a "$attempt" --arg r "$EXIT_REASON" '{rc:$rc, attempts:$a, reason:$r}' > "$OUT/round-$R.launch.exit" 2>/dev/null || true; }
+trap write_exit EXIT
+fail() { EXIT_REASON="$1"; echo "{\"layer\":$N,\"round\":$R,\"error\":$(jq -Rn --arg e "$1" '$e'),\"attempts\":$attempt}"; exit 5; }
+[ -d "$WT" ] || { EXIT_REASON="no worktree for $LAYER at $WT (run sarp-worktrees create)"; echo "sarp-launch-round: $EXIT_REASON" >&2; exit 4; }
+
+SLOT_FD=""
+acquire_slot() { # blocks until a slot is free or $WAIT seconds pass; polls, so a released slot is seen within ~30s
+  local deadline=$(( $(date +%s) + WAIT )) i waited=0
+  while :; do
+    for ((i=0;i<SLOTS;i++)); do
+      exec {SLOT_FD}>>"$SLOT_DIR/$i"
+      flock -n "$SLOT_FD" && { SLOT_ID="$i"; return 0; }
+      exec {SLOT_FD}>&-
+    done
+    [ "$waited" -eq 1 ] || { note "layer $N round $R waiting for a machine slot ($(slots_held)/$SLOTS held)"; waited=1; }
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep $((15 + RANDOM % 15))
+  done
+}
+release_slot() { [ -n "$SLOT_FD" ] && exec {SLOT_FD}>&-; SLOT_FD=""; }
+wait_for_memory() {
+  local deadline=$(( $(date +%s) + WAIT )) waited=0
+  while ! mem_ok; do
+    [ "$waited" -eq 1 ] || { note "layer $N round $R waiting for memory (free=$(mem_gib MemFree) avail=$(mem_gib MemAvailable) GiB; floor free>=${MIN_FREE} avail>=${MIN_AVAIL})"; waited=1; }
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 30
+  done
+}
+
+rc=0
+while :; do
+  attempt=$((attempt+1))
+  acquire_slot || fail "no machine slot free within ${WAIT}s ($(slots_held)/$SLOTS held by reviews on this host)"
+  wait_for_memory || { release_slot; fail "memory stayed under the floor for ${WAIT}s (free=$(mem_gib MemFree) avail=$(mem_gib MemAvailable) GiB)"; }
+  note "layer $N round $R attempt $attempt start (slot $SLOT_ID, free=$(mem_gib MemFree) avail=$(mem_gib MemAvailable) GiB)"
+  rc=0
+  ( cd "$WT" && "$SARP_DIR/scripts/sarp-review-round" --layer "$LAYER" --base "$BASE" --round "$R" \
+      --out "$OUT" --reviewers "$REVIEWERS" --timeout "$TIMEOUT" --repo-dir "$WT" --state "$STATE" \
+      >"$OUT/round-$R.stdout" 2>"$OUT/round-$R.stderr" ) || rc=$?
+  release_slot
+  [ "$rc" -eq 6 ] || break                         # 6 = transient: back off, then the same round again
+  [ "$attempt" -lt "$ATTEMPTS" ] || break
+  delay=$(( ${SARP_BACKOFF_BASE:-60} * (1 << (attempt - 1)) )); [ "$delay" -gt 600 ] && delay=600; delay=$(( delay + RANDOM % (${SARP_BACKOFF_BASE:-60} / 2 + 1) ))
+  note "layer $N round $R attempt $attempt transient ($(jq -r '[.reviewers[]? | select(.status=="transient") | .error] | join("; ")' "$OUT/round-$R.json" 2>/dev/null | head -c 200)); retry in ${delay}s"
+  sleep "$delay"
+done
+
+J="$OUT/round-$R.json"
+if [ "$rc" -eq 6 ] && jq -e . "$J" >/dev/null 2>&1; then
+  # Still transient after every attempt. One last read of the window decides whether this was an
+  # exhausted subscription hiding behind throttle wording (then it is the stop it should be) or a
+  # host that stayed unreachable (then the round is void and the next sweep tries again).
+  QRC=0; "$SARP_DIR/scripts/quota-check" >/dev/null 2>&1 || QRC=$?
+  if [ "$QRC" -eq 1 ]; then
+    jq '.rate_limited = true | .transient = false | .reviewers |= map_values(if .status=="transient" then .status="rate_limited" | .error="window exhausted (confirmed by quota-check after transient retries)" else . end)' "$J" > "$J.tmp" && mv "$J.tmp" "$J"
+    rc=3; note "layer $N round $R: quota-check confirms an exhausted window; reported as rate_limited"
+  else
+    note "layer $N round $R: still transient after $attempt attempts; round void"
+  fi
+fi
+
+if jq -e . "$J" >/dev/null 2>&1; then
+  EXIT_REASON="$(jq -r 'if (.status // "")=="refused" then "refused: " + (.reason // "") else "ok" end' "$J")"
+  PRI_RE='^P[0-2]$'; [ "$(jq -r '.config.fix_priority // "P2"' "$STATE")" = P3 ] && PRI_RE='^P[0-3]$'
+  jq -c --argjson n "$N" --argjson a "$attempt" --arg re "$PRI_RE" '{layer:$n, round, seconds, all_completed, rate_limited, transient:(.transient // false),
+      attempts:$a, findings:(.findings|length),
+      actionable:(.findings|map(select((.priority // "P2")|test($re)))|length),
+      file:"'"$J"'"}' "$J"
+else
+  EXIT_REASON="no round json (rc=$rc)"
+  echo "{\"layer\":$N,\"round\":$R,\"attempts\":$attempt,\"error\":\"no round json (rc=$rc)\",\"stderr\":$(tail -c 300 "$OUT/round-$R.stderr" | jq -Rs .)}"
+fi
+exit $rc

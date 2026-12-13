@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# sarp-agent — run one sarp-* role (verifier, fixer, rewriter, reader) headless, from any harness.
+#
+#   sarp-agent --state <state.json> --role verifier|fixer|rewriter|reader --prompt-file <f>
+#              [--cwd <dir>] [--timeout 1200] [--engine <selector>] [--check-paths <f>...]
+#
+# THE ENGINE IS A SELECTOR, ONE PER ROLE GROUP, DEFAULT CODEX. A selector is one of:
+#   codex         `codex exec` on gpt-6-astra at medium, hermetic CODEX_HOME (auth + model only; no MCP,
+#                 no plugins), sandboxed by role: verifier/reader --sandbox read-only (cannot write
+#                 anywhere), fixer/rewriter --sandbox workspace-write (may edit only under --cwd).
+#   claude-opus   `claude -p --agent sarp-<role> --model opus` — the definitions under
+#                 references/agents/definitions, effort medium, tools allow-listed by role, dontAsk.
+#   claude-fable  the same definitions on `--model fable`.
+#   claude        an alias of claude-opus: Claude means Opus unless fable is named.
+# The four roles form two groups; each group shares a sandbox mode and takes one selector:
+#   read-only  verifier, reader     config.verifier_engine   (the `verifier:` invocation argument)
+#   writer     fixer, rewriter      config.fixer_engine      (the `fixer:` invocation argument)
+# Resolution order: --engine, then SARP_AGENT_ENGINE, then the group's key in --state, then the legacy
+# config.agent_engine (`agents:` writes both group keys at preflight), then codex if it is on PATH,
+# else claude-opus. A configured engine that is missing is exit 4, never a silent switch.
+# On claude the model is passed on every call — the CLI flag beats the definition's `model:` line
+# (verified 2026-09-21: `--agent sarp-reader --model fable` answered on claude-fable-5-1) — and the
+# model the CLI reports back is checked against the selector: a mismatch is exit 5 with the .out
+# removed, so a run never lands silently on the session default.
+#
+# EVERY RUN LEAVES A RECORD. The run id is <role>-<UTC stamp>-<pid>; under <run-dir>/agents/ it writes
+#   <id>.prompt   the prompt as sent (ALLOWED_CHECK line included)
+#   <id>.out      the agent's final message — the structured block the prompts require
+#   <id>.meta     selector, engine, model, role, cwd, seconds, attempt, exit
+# and prints `run: <id>` as the FIRST stdout line, then the final message. `sarp-state set-verdict`
+# accepts a fix / decline-invalid / needs-human verdict only with --agent-run <id> whose .out exists:
+# a verdict is never the orchestrator's own reading, and a run with no record never happened.
+#
+# Fixer and rewriter runs never run a test suite: they get SARP_NO_SUITE=1, `nice -n 10`, and a first
+# prompt line `ALLOWED_CHECK: <the one narrow command they may run>` (run-checks --scope related over
+# --check-paths, or --scope quick without them). Suites run once, centrally, at the gate.
+#
+# A throttle, overload or dropped stream is retried three times with backoff; a usage-limit exhaustion
+# is exit 3 and never retried. Exit 5 = no usable result (the .meta still records the attempt).
+set -euo pipefail
+usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; }
+STATE=""; ROLE=""; PF=""; CWD="."; TIMEOUT=1200; SEL="${SARP_AGENT_ENGINE:-}"; CHECK_PATHS=()
+EFFORT="medium"   # both engines, every role and model: verification and fixing are bounded tasks; higher effort measured slower, not more accurate
+while [ $# -gt 0 ]; do case "$1" in
+  --help|-h) usage; exit 0 ;;
+  --state) STATE="$2"; shift 2 ;;
+  --role) ROLE="$2"; shift 2 ;; --prompt-file) PF="$2"; shift 2 ;; --cwd) CWD="$2"; shift 2 ;; --timeout) TIMEOUT="$2"; shift 2 ;;
+  --engine) SEL="$2"; shift 2 ;;
+  --check-paths) shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do CHECK_PATHS+=("$1"); shift; done ;;
+  *) echo "sarp-agent: unknown argument $1 (--help)" >&2; exit 4 ;; esac; done
+[ -f "$STATE" ] || { echo "sarp-agent: --state <state.json> is required (the run record lives next to it)" >&2; exit 4; }
+case "$ROLE" in verifier|fixer|rewriter|reader) : ;; *) echo "sarp-agent: --role must be verifier, fixer, rewriter or reader" >&2; exit 4 ;; esac
+[ -s "$PF" ] || { echo "sarp-agent: --prompt-file missing or empty" >&2; exit 4; }
+command -v jq >/dev/null || { echo "sarp-agent: jq is required" >&2; exit 4; }
+[ -d "$CWD" ] || { echo "sarp-agent: --cwd does not exist: $CWD" >&2; exit 4; }
+CWD="$(cd "$CWD" && pwd)"
+
+# The role's group decides the sandbox mode and which selector key applies.
+WRITER=0; GROUP_KEY=verifier_engine
+case "$ROLE" in fixer|rewriter) WRITER=1; GROUP_KEY=fixer_engine ;; esac
+if [ -z "$SEL" ] && [ -s "$STATE" ]; then SEL="$(jq -r ".config.$GROUP_KEY // .config.agent_engine // empty" "$STATE" 2>/dev/null || true)"; fi
+if [ -z "$SEL" ]; then if command -v codex >/dev/null; then SEL=codex; else SEL=claude-opus; fi; fi
+CLAUDE_MODEL=""
+case "$SEL" in
+  codex)              ENGINE=codex ;;
+  claude|claude-opus) SEL=claude-opus;  ENGINE=claude; CLAUDE_MODEL=opus ;;
+  claude-fable)       ENGINE=claude; CLAUDE_MODEL=fable ;;
+  *) echo "sarp-agent: engine must be codex, claude, claude-opus or claude-fable (got '$SEL' for $GROUP_KEY)" >&2; exit 4 ;;
+esac
+SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RUN_DIR="$(cd "$(dirname "$STATE")" && pwd)"
+AG="$RUN_DIR/agents"; mkdir -p "$AG"
+ID="$ROLE-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+PROMPT="$AG/$ID.prompt"; OUT="$AG/$ID.out"; META="$AG/$ID.meta"
+
+# The prompt as sent. Fixer and rewriter get the one check they may run on the first line.
+if [ "$WRITER" -eq 1 ]; then
+  if [ "${#CHECK_PATHS[@]}" -gt 0 ]; then
+    ALLOWED="run-checks --repo-dir $CWD --scope related --paths ${CHECK_PATHS[*]}"
+  else
+    ALLOWED="run-checks --repo-dir $CWD --scope quick"
+  fi
+  { printf 'ALLOWED_CHECK: %s\n\n' "$ALLOWED"; cat "$PF"; } > "$PROMPT"
+  export SARP_NO_SUITE=1
+  NICE=(nice -n 10)
+else
+  cp "$PF" "$PROMPT"; NICE=()
+fi
+
+EXHAUST_RE="hit your (usage )?limit|usage limit reached|(weekly|5-hour|five-hour|session) limit|out of extra usage"
+TRANSIENT_RE="rate.?limit|too many requests|overloaded|temporarily|stream disconnected|retry limit|reconnect|connection (error|reset|refused|closed)|ECONNRESET|ETIMEDOUT|fetch failed|network|timed out|(^|[^0-9])(429|5[0-9][0-9])([^0-9]|$)"
+RAW="$(mktemp)"; ERR="$(mktemp)"; trap 'rm -f "$RAW" "$ERR"' EXIT
+START=$(date +%s); MODEL=""
+meta() { # meta <attempt> <exit>
+  jq -nc --arg id "$ID" --arg role "$ROLE" --arg selector "$SEL" --arg engine "$ENGINE" --arg effort "$EFFORT" --arg model "$MODEL" --arg cwd "$CWD" \
+         --argjson secs "$(( $(date +%s) - START ))" --argjson attempt "$1" --argjson exit "$2" --arg pf "$PF" \
+         '{id:$id, role:$role, selector:$selector, engine:$engine, effort:$effort, model:$model, cwd:$cwd, seconds:$secs, attempt:$attempt, exit:$exit, prompt_source:$pf, at:(now|todate)}' > "$META"
+}
+
+run_codex() { # one attempt; leaves the final message in $OUT, the event stream in $RAW, stderr in $ERR
+  local home="${SARP_CODEX_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/split-and-review/codex-home}" mode
+  mkdir -p "$home"
+  [ -e "$home/auth.json" ] || ln -s "${CODEX_HOME:-$HOME/.codex}/auth.json" "$home/auth.json"
+  # Written once, not on every call: the home is shared by concurrent agents, and codex appends its own
+  # project-trust entries to this file; truncating it under a running agent would be a race.
+  { [ -f "$home/config.toml" ] && grep -q '^model = "gpt-6-astra"' "$home/config.toml" && grep -q "^model_reasoning_effort = \"$EFFORT\"" "$home/config.toml"; } \
+    || printf 'model = "gpt-6-astra"\nmodel_reasoning_effort = "%s"\n' "$EFFORT" > "$home/config.toml"
+  [ "$WRITER" -eq 1 ] && mode=workspace-write || mode=read-only
+  MODEL="gpt-6-astra"
+  : > "$OUT"
+  # </dev/null: with no prompt argument codex reads stdin; the prompt is positional here, so stdin is closed.
+  CODEX_HOME="$home" "${NICE[@]}" timeout --kill-after=10s "$TIMEOUT" codex exec --ephemeral --json --skip-git-repo-check \
+      -C "$CWD" --sandbox "$mode" --model gpt-6-astra -c "model_reasoning_effort=\"$EFFORT\"" \
+      -o "$OUT" "$(cat "$PROMPT")" </dev/null >"$RAW" 2>"$ERR" || true
+}
+codex_fail_text() {
+  { cat "$ERR"
+    jq -R -r 'fromjson? | select(.type=="turn.failed") | (.error.message // .error // "") | tostring' "$RAW"
+    jq -R -r 'fromjson? | select(.type=="item.completed") | .item | select(.type=="error") | .message // ""' "$RAW"
+  } 2>/dev/null | tr '\n' ' '
+}
+
+run_claude() { # the sarp-<role> definition, headless, on the selector's model
+  local ro tools
+  [ -e "$HOME/.claude/agents/sarp-$ROLE.md" ] || { echo "sarp-agent: ~/.claude/agents/sarp-$ROLE.md missing (preflight installs it)" >&2; exit 4; }
+  ro="Read Glob Grep Bash(git *) Bash(grep *) Bash(rg *) Bash(find *) Bash(ls *) Bash(cat *) Bash(head *) Bash(sed *) Bash(wc *)"
+  if [ "$WRITER" -eq 1 ]; then
+    tools="$ro Edit Write Bash(node *) Bash(npm *) Bash(pnpm *) Bash(yarn *) Bash(bun *) Bash(npx *) Bash(python3 *) Bash(cargo *) Bash(go *) Bash(make *) Bash($SARP_DIR/scripts/run-checks *) Bash(run-checks *)"
+  else
+    tools="$ro"
+  fi
+  : > "$OUT"
+  # --model is passed on every call: the definition's `model: opus` is only the fallback for a call that
+  # names none, and the CLI flag wins over it, which is what lets one definition serve opus and fable.
+  ( cd "$CWD" && "${NICE[@]}" timeout --kill-after=10s "$TIMEOUT" claude -p "$(cat "$PROMPT")" --agent "sarp-$ROLE" --model "$CLAUDE_MODEL" --effort "$EFFORT" \
+      --output-format json --permission-mode dontAsk --allowedTools "$tools" </dev/null >"$RAW" 2>"$ERR" ) || true
+  jq -e . "$RAW" >/dev/null 2>&1 && [ "$(jq -r '.is_error // false' "$RAW")" = false ] && jq -r '.result // ""' "$RAW" > "$OUT"
+  MODEL="$(jq -r '.modelUsage // {} | keys | join(",")' "$RAW" 2>/dev/null || true)"
+}
+claude_fail_text() { { jq -r '.result // ""' "$RAW" 2>/dev/null; cat "$ERR"; } | tr '\n' ' '; }
+
+for attempt in 1 2 3; do
+  if [ "$ENGINE" = codex ]; then
+    command -v codex >/dev/null || { echo "sarp-agent: codex is not on PATH ($SEL is configured for $GROUP_KEY)" >&2; meta "$attempt" 4; exit 4; }
+    run_codex; TXT="$(codex_fail_text)"
+  else
+    command -v claude >/dev/null || { echo "sarp-agent: claude is not on PATH ($SEL is configured for $GROUP_KEY)" >&2; meta "$attempt" 4; exit 4; }
+    run_claude; TXT="$(claude_fail_text)"
+  fi
+  if [ -s "$OUT" ]; then
+    if [ "$ENGINE" = claude ]; then
+      # The model the CLI reports must be the selector's family. A positive mismatch is a stop with the
+      # result discarded — a verdict from the wrong model is the silent switch this script exists to refuse.
+      if [ -n "$MODEL" ]; then
+        case "$MODEL" in *"claude-$CLAUDE_MODEL"*) : ;; *)
+          meta "$attempt" 5; rm -f "$OUT"
+          echo "sarp-agent: run=$ID answered on $MODEL, not $SEL (--model $CLAUDE_MODEL was ignored); result discarded, never a silent switch" >&2; exit 5 ;;
+        esac
+      else
+        MODEL="unconfirmed"
+        echo "sarp-agent: run=$ID warning: the CLI reported no modelUsage, the model behind $SEL is unconfirmed" >&2
+      fi
+    fi
+    meta "$attempt" 0
+    echo "run: $ID"
+    cat "$OUT"
+    echo "sarp-agent: run=$ID role=$ROLE selector=$SEL engine=$ENGINE model=$MODEL attempt=$attempt seconds=$(( $(date +%s) - START ))" >&2
+    exit 0
+  fi
+  if grep -qiE "$EXHAUST_RE" <<<"$TXT"; then
+    meta "$attempt" 3
+    echo "sarp-agent: run=$ID subscription window exhausted ($SEL): $(head -c 200 <<<"$TXT")" >&2; exit 3
+  fi
+  if [ "$attempt" -lt 3 ] && grep -qiE "$TRANSIENT_RE" <<<"$TXT"; then
+    echo "sarp-agent: run=$ID transient failure ($SEL), retry $attempt/3 after $((30 * attempt))s: $(head -c 120 <<<"$TXT")" >&2; sleep $((30 * attempt)); continue
+  fi
+  meta "$attempt" 5
+  rm -f "$OUT"
+  echo "sarp-agent: run=$ID no result from $SEL ($ROLE): $(head -c 300 <<<"$TXT")" >&2; exit 5
+done

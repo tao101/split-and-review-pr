@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# quota-check — report the Claude subscription's rolling windows as one JSON object.
+#
+#   quota-check [--need <reviews>] [--minutes-per-review 6]
+#
+# Exit 0 = windows read. 1 = the probe itself was rate-limited (already exhausted).
+# 5 = could not read. Never treat a failure here as "plenty of quota".
+#
+# There is no offline way to read the windows: they arrive as a `rate_limit_event` on the
+# stream-json channel, so this spends one trivial haiku turn to learn them. This is the one Claude
+# call in the skill that is not Opus: it does no review work, its only output is one word, and the
+# rate-limit event it exists to read is identical whichever model answers. That is the cheapest
+# probe available and it is worth it — starting a multi-hour run into an exhausted window is the
+# failure this prevents.
+set -euo pipefail
+
+NEED=0; MPR=6
+[ "${1-}" = "--help" ] && { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --need) NEED="${2-0}"; shift 2 ;;
+    --minutes-per-review) MPR="${2-6}"; shift 2 ;;
+    *) echo "quota-check: unknown argument: $1" >&2; exit 5 ;;
+  esac
+done
+command -v jq >/dev/null 2>&1 || { echo "quota-check: jq is required" >&2; exit 5; }
+
+RAW="$(mktemp)"; ERR="$(mktemp)"
+trap 'rm -f "$RAW" "$ERR"' EXIT
+
+timeout 120 claude -p "reply with the single word: ok" \
+  --output-format stream-json --verbose --permission-mode dontAsk --model haiku \
+  </dev/null >"$RAW" 2>"$ERR" || true
+
+# Exhaustion wording only. "limit .*(reached|exceeded)" used to be here and matched "rate limit
+# exceeded" — a concurrency throttle — as an exhausted window.
+if grep -qiE "hit your (usage )?limit|usage limit reached|(weekly|5-hour|five-hour|session) limit|out of extra usage" "$ERR" "$RAW" 2>/dev/null; then
+  RESET="$(grep -ohiE 'resets?[^.\"]*' "$ERR" "$RAW" 2>/dev/null | head -1 || true)"
+  jq -n --arg r "$RESET" '{status:"exhausted", exhausted:true, reset:$r,
+    error:"the subscription window is already exhausted; nothing can run until it resets"}'
+  exit 1
+fi
+
+INFO="$(jq -s -c '[.[] | select(.type=="rate_limit_event") | .rate_limit_info] | last // empty' "$RAW" 2>/dev/null || true)"
+[ -n "$INFO" ] || { echo '{"status":"unknown","error":"no rate_limit_event in the probe output"}'; exit 5; }
+# The structured signal outranks any wording: a rejected window is exhausted whatever the text said.
+if [ "$(jq -r '.status // ""' <<<"$INFO")" = rejected ]; then
+  jq -n --argjson i "$INFO" '{status:"exhausted", exhausted:true, reset:(($i.unifiedWindows.five_hour.resetsAt // $i.unifiedWindows.seven_day.resetsAt // 0) | todate),
+    error:"the subscription window is exhausted (rate_limit_event status rejected); nothing can run until it resets"}'
+  exit 1
+fi
+
+NOW="$(date +%s)"
+jq -n --argjson i "$INFO" --argjson now "$NOW" --argjson need "$NEED" --argjson mpr "$MPR" '
+  # The binding window is whichever is nearer its ceiling, not always the weekly one.
+  ($i.unifiedWindows.five_hour) as $h | ($i.unifiedWindows.seven_day) as $d
+  | (if ($h.utilization // 0) >= ($d.utilization // 0) then {name:"five_hour"} + $h
+     else {name:"seven_day"} + $d end) as $bind
+  | {
+      status: ($i.status // "unknown"),
+      using_overage: ($i.isUsingOverage // false),
+      binding: $bind.name,
+      headroom: ((1 - ($bind.utilization // 0)) * 100 | round),
+      windows: {
+        five_hour:  {used_pct: (($h.utilization // 0) * 100 | round), resets_in_min: ((($h.resetsAt // $now) - $now) / 60 | round)},
+        seven_day:  {used_pct: (($d.utilization // 0) * 100 | round), resets_in_min: ((($d.resetsAt // $now) - $now) / 60 | round)}
+      },
+      # A projection, not a promise: consumption per review varies with diff size. It exists to
+      # catch the clearly-doomed run at the gate, not to schedule the borderline one.
+      projection: (if $need > 0 then {
+          reviews_needed: $need,
+          minutes_needed: ($need * $mpr),
+          window_minutes_left: ((($bind.resetsAt // $now) - $now) / 60 | round),
+          likely_sufficient: ((1 - ($bind.utilization // 0)) > 0.25)
+        } else null end)
+    }'

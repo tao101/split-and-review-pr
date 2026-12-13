@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# claude-review — one Claude code-review of a layer, as one JSON object on stdout.
+#
+#   claude-review --base <ref> [--repo-dir <path>] [--timeout <sec>]
+#
+# The model is pinned to `opus`. The user's session default is a different model that must never
+# review; `--model opus` is tolerated for older call sites, any other value is refused.
+#
+# The review level is pinned to `medium` and is not tunable. `--level medium` is accepted so an
+# older call site still works; any other value is refused rather than quietly changed.
+#
+# Reviews the checked-out layer against <ref>. Exit 0 = a review completed (with or without
+# findings). 4 = precondition failure. 5 = tool error. Callers gate on .status, never on the
+# exit code alone.
+#
+# Runs the `claude` CLI headless, so it works identically under Claude Code and under Codex.
+set -euo pipefail
+
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+BASE=""; REPO_DIR="."; TIMEOUT=900; DECLINED_FILE=""
+readonly MODEL="opus"   # pinned: every Claude call this skill makes is Opus, never the session default
+readonly LEVEL="medium"   # pinned: /code-review level and --effort both medium; reviewers never run at the session default
+SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# emit <status> <kind> <message> [reset]  — the no-findings envelope every non-completed path prints
+emit() {
+  jq -nc --arg s "$1" --arg k "$2" --arg m "$3" --arg r "${4-}" --arg b "$BASE" \
+    '{tool:"claude", status:$s, kind:$k, base:$b, finding_count:0, cost_usd:0, findings:[], raw_summary:null,
+      reset:(if $r=="" then null else $r end), error:$m}'
+  echo "claude-review: $3" >&2
+}
+# die <exit-code> <kind> <message>
+die() { emit error "$2" "$3"; exit "$1"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base)     BASE="${2-}"; shift 2 ;;
+    --declined-file) DECLINED_FILE="${2-}"; shift 2 ;;   # titles already adjudicated: do not raise them again
+    --level)
+      # Tolerate the pinned value; refuse anything else loudly so a stale caller cannot
+      # silently run a different review level than the skill guarantees.
+      [ "${2-}" = "medium" ] || die 4 precondition "review level is pinned to 'medium'; refusing --level ${2-<missing>}"
+      shift 2 ;;
+    --repo-dir) REPO_DIR="${2-}"; shift 2 ;;
+    --timeout)  TIMEOUT="${2-}"; shift 2 ;;
+    --model)
+      [ "${2-}" = "opus" ] || die 4 precondition "model is pinned to 'opus'; refusing --model ${2-<missing>}"
+      shift 2 ;;
+    *) die 4 precondition "unknown argument: $1" ;;
+  esac
+done
+
+command -v jq     >/dev/null 2>&1 || { echo "claude-review: jq is required" >&2; exit 4; }
+command -v claude >/dev/null 2>&1 || die 4 precondition "claude is not on PATH"
+[ -n "$BASE" ] || die 4 precondition "--base <ref> is required"
+
+# LEVEL is readonly above, so the only reachable values are `medium` and a rejected --level.
+# `ultra` is user-triggered and separately billed, and is unreachable by construction.
+
+ROOT="$(git -C "$REPO_DIR" rev-parse --show-toplevel 2>/dev/null)" || die 4 precondition "not a git repository: $REPO_DIR"
+cd "$ROOT"
+
+# Both review CLIs read the working tree. A dirty tree silently changes what is reviewed.
+DIRTY="$(git status --porcelain --untracked-files=no)"
+[ -z "$DIRTY" ] || die 4 precondition "worktree has uncommitted tracked changes; commit or stash first"
+
+git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null \
+  || die 4 precondition "base ref does not resolve to a commit: $BASE"
+
+LAYER="$(git rev-parse --abbrev-ref HEAD)"
+[ "$LAYER" != "HEAD" ] || die 4 precondition "detached HEAD; check out the layer branch first"
+
+# The files this layer legitimately owns. A finding outside them is not wrong — Claude follows
+# callees into lower layers, which is how it catches the defects a per-layer diff hides — but it
+# belongs to another layer, so it is labelled rather than dropped.
+mapfile -t OWNED < <(git diff --name-only "$BASE".."$LAYER")
+OWNED_JSON="$(printf '%s\n' "${OWNED[@]-}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+
+RAW="$(mktemp)"; ERR="$(mktemp)"
+trap 'rm -f "$RAW" "$ERR"' EXIT
+
+# </dev/null is mandatory: without it the CLI waits on stdin before starting.
+# dontAsk alone silently DENIES the read-only shell calls the review needs and degrades the
+# review without failing, so the allowlist below is load-bearing, not defensive decoration.
+#
+# The fenced-json instruction is load-bearing too. Verified 2026-09-06 on claude 2.1.261: with
+# ReportFindings absent from the allowlist, /code-review cannot call it and falls back to prose
+# bullets, the block parser below matches nothing, and the round is recorded as ZERO findings --
+# four consecutive "clean" rounds each in fact carried 3-9 real findings. ReportFindings is now
+# allowed, and the block is demanded in the text as well so the parser never depends on which of
+# the two paths the reviewer takes.
+PROMPT="/code-review ${LEVEL} ${LAYER}
+
+After the review, ALWAYS end your reply with every finding as ONE fenced json block:
+\`\`\`json
+{\"findings\":[{\"file\":\"path\",\"line\":1,\"short_summary\":\"...\",\"summary\":\"...\",\"failure_scenario\":\"...\",\"category\":\"correctness\"}]}
+\`\`\`
+Emit the block even when there are no findings (use an empty array). This block is the
+machine-readable result; prose alone is discarded."
+
+# Findings already adjudicated on this layer. Without this the reviewer re-raises the same
+# declined claim every round, each costing a full verification pass to decline again.
+if [ -n "$DECLINED_FILE" ] && [ -s "$DECLINED_FILE" ]; then
+  PROMPT="${PROMPT}
+
+These findings were already reviewed on this layer and deliberately settled -- each was verified
+against the code and either fixed, or declined as invalid, out of scope, or below the priority bar.
+Do NOT raise any of them again, in any rewording:
+$(cat "$DECLINED_FILE")
+
+Raise something only if it is genuinely distinct from every line above. If you believe one of them
+was settled wrongly, say so in prose and leave it out of the json block."
+fi
+RC=0
+timeout --kill-after=10s "$TIMEOUT" \
+  claude -p "$PROMPT" \
+    --output-format json \
+    --permission-mode dontAsk \
+    --model "$MODEL" \
+    --effort medium \
+    --allowedTools "ReportFindings Read Glob Grep Bash(git *) Bash(grep *) Bash(find *) Bash(ls *) Bash(cat *) Bash(head *) Bash(wc *) Bash(sed *) Bash(rg *)" \
+    </dev/null >"$RAW" 2>"$ERR" || RC=$?
+
+if [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ]; then
+  die 5 timeout "claude review timed out after ${TIMEOUT}s"
+fi
+
+# ── Failure classification ─────────────────────────────────────────────────────────────────────
+# Only a FAILED run is classified, from its error text and `api_error_status`. A completed review's
+# prose is never scanned for limit words: a real run (2026-09-05, a benchmark project)
+# matched "rate limit" and the word "resets" inside its own
+# findings, three times on one layer, reported "subscription window exhausted" with no reset time,
+# and stopped the run while quota-check showed 40-60% headroom. Three outcomes:
+#   rate_limited (exit 3)  the window is exhausted: the CLI said so AND the quota probe agrees
+#   transient    (exit 6)  a throttle (429), an overloaded upstream (529/5xx), a dropped connection —
+#                          the launcher retries the round with backoff; the orchestrator never sees it
+#   error        (exit 5)  anything else
+# A zero-finding envelope is never produced here: "could not run" must never read as "nothing found".
+HAS_JSON=0; jq -e . "$RAW" >/dev/null 2>&1 && HAS_JSON=1
+IS_ERROR=true; [ "$HAS_JSON" -eq 1 ] && IS_ERROR="$(jq -r '.is_error // false' "$RAW")"
+if [ "$RC" -ne 0 ] || [ "$IS_ERROR" != false ]; then
+  API_STATUS=""; [ "$HAS_JSON" -eq 1 ] && API_STATUS="$(jq -r '.api_error_status // empty' "$RAW")"
+  ERRTXT="$(cat "$ERR"; if [ "$HAS_JSON" -eq 1 ]; then jq -r '.result // ""' "$RAW"; fi)"   # an if, not &&: a failing && as the last command would abort under set -e
+  EXHAUST_RE="hit your (usage )?limit|usage limit reached|(weekly|5-hour|five-hour|session) limit|out of extra usage"
+  TRANSIENT_RE="rate.?limit|overloaded|temporarily limiting|too many|concurren|(^|[^0-9])(429|5[0-9][0-9])([^0-9]|$)|connection (error|reset|refused)|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|socket hang up|network|timed out|retrying"
+  if grep -qiE "$EXHAUST_RE" <<<"$ERRTXT"; then
+    # The CLI's wording is necessary, not sufficient. A subscription 429 and a concurrency 429 share a
+    # type, so the window itself is read before the run is told to stop.
+    QRC=0; Q="$("$SARP_DIR/scripts/quota-check" 2>/dev/null)" || QRC=$?
+    if [ "$QRC" -eq 1 ] || jq -e '(.status=="rejected") or ((.headroom // 100) <= 0)' <<<"$Q" >/dev/null 2>&1; then
+      RESET="$(grep -ohiE 'resets? (at|in)[^.\"]{0,60}' <<<"$ERRTXT" | head -1 || true)"
+      [ -n "$RESET" ] || RESET="$(jq -r '.reset // empty' <<<"$Q" 2>/dev/null || true)"
+      emit rate_limited usage_limit "subscription window exhausted; not a clean round ${RESET:+($RESET)}" "$RESET"
+      exit 3
+    fi
+    emit transient limit_text_unconfirmed "limit wording but the window has headroom ($(jq -r '.headroom // "?"' <<<"$Q" 2>/dev/null)%): treating as a throttle: $(head -c 160 <<<"$ERRTXT" | tr '\n' ' ')"
+    exit 6
+  fi
+  if grep -qiE "$TRANSIENT_RE" <<<"$ERRTXT" || [[ "$API_STATUS" =~ ^(429|5[0-9][0-9])$ ]]; then
+    emit transient "api_${API_STATUS:-transport}" "retryable failure (rc=$RC, api_status=${API_STATUS:-none}): $(head -c 160 <<<"$ERRTXT" | tr '\n' ' ')"
+    exit 6
+  fi
+  die 5 error "claude reported an error (rc=$RC, api_status=${API_STATUS:-none}): $(head -c 200 <<<"$ERRTXT" | tr '\n' ' ')"
+fi
+
+# Findings come back as a fenced ```json block inside .result, in the ReportFindings shape.
+# Take the LAST such block: the review may quote an example earlier in its reasoning.
+jq -r '.result // ""' "$RAW" > "$RAW.txt"
+FINDINGS="$(perl -0777 -ne '
+    my @b = /```json\s*(.*?)```/gs;
+    print $b[-1] if @b;
+  ' "$RAW.txt" | jq -c 'if type == "object" then (.findings // []) else . end' 2>/dev/null || echo 'null')"
+[ -n "$FINDINGS" ] && [ "$FINDINGS" != "null" ] || FINDINGS='[]'
+
+# A review whose shell calls were denied saw less than it should have. Surface it; never hide it.
+DEGRADED=false
+grep -qiE 'denied by|permission denied|was blocked' "$RAW.txt" && DEGRADED=true
+
+# Whether /code-review ran its OWN verify pass. Measured 2026-08-28 across six benchmark runs and
+# one local run: headless `claude -p` spawns 0 subagents and emits no CONFIRMED/PLAUSIBLE verdicts,
+# so it does NOT self-verify. The loop's own adversarial gate is therefore load-bearing, not
+# redundant. Reported so a future CLI change that starts self-verifying is visible rather than assumed.
+SPAWNED="$(jq -r '.subagent_stats.spawned // 0' "$RAW")"
+VERDICTS=0
+grep -qiE '\b(CONFIRMED|PLAUSIBLE)\b' "$RAW.txt" && VERDICTS=1
+SELF_VERIFIED=false
+{ [ "$SPAWNED" -gt 0 ] || [ "$VERDICTS" -eq 1 ]; } && SELF_VERIFIED=true
+
+jq -n \
+  --argjson f "$FINDINGS" \
+  --argjson owned "$OWNED_JSON" \
+  --arg base "$BASE" --arg layer "$LAYER" --arg level "$LEVEL" \
+  --argjson degraded "$DEGRADED" \
+  --argjson self_verified "$SELF_VERIFIED" \
+  --argjson cost "$(jq '.total_cost_usd // 0' "$RAW")" \
+  --arg summary "$(head -c 60000 "$RAW.txt")" '
+  ($f | map({
+      severity:    (.severity // .category // "unspecified"),
+      title:       (.short_summary // .summary // "untitled"),
+      file:        (.file // null),
+      start_line:  (.line // .start_line // null),
+      end_line:    (.end_line // .line // null),
+      body:        ([(.summary // ""), (.failure_scenario // "")] | map(select(length > 0)) | join("\n\nFailure scenario: ")),
+      cross_layer: ((.file // "") as $p | ($owned | index($p)) == null)
+    })) as $findings
+  | { tool: "claude", status: "completed", base: $base, layer: $layer, level: $level,
+      finding_count: ($findings | length), cost_usd: $cost, degraded: $degraded,
+      self_verified: $self_verified,
+      cross_layer_count: ($findings | map(select(.cross_layer)) | length),
+      findings: $findings, raw_summary: $summary, error: null }'

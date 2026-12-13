@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+
+# --- portability: /proc/meminfo is Linux-only. On Darwin emit the two lines the floor reads,
+# --- in kB, from vm_stat. macOS keeps "free" near zero by design, so both MemFree and
+# --- MemAvailable map to free+inactive+speculative+purgeable (what Activity Monitor calls
+# --- available); the 2/4 GiB floor then means the same thing it means on Linux.
+sarp_meminfo() {
+  if [ -r /proc/meminfo ]; then cat /proc/meminfo; return; fi
+  vm_stat 2>/dev/null | awk '
+    /page size of/ { for (i=1;i<=NF;i++) if ($i=="of") { ps=$(i+1); break } }
+    /^Pages free:/        { f=$3+0 }
+    /^Pages inactive:/    { in_=$3+0 }
+    /^Pages speculative:/ { sp=$3+0 }
+    /^Pages purgeable:/   { pu=$3+0 }
+    END { if (ps=="") ps=4096; kb=(f+in_+sp+pu)*ps/1024
+          printf "MemFree:       %d kB\nMemAvailable:  %d kB\n", kb, kb }'
+}
+
+# run-checks — run the project's own checks, capped at 25% of CPU threads, as one JSON object.
+#
+#   run-checks [--repo-dir <path>] [--timeout <sec>] [--jobs <n>] [--scope quick|related|full|ci] [--paths <f>...]
+#
+# Exit 0 = every check that exists passed. 1 = at least one failed. 5 = could not run.
+# `quick` = lint + typecheck, no lock, concurrent. `related` = quick + only the tests that import
+# the given --paths. `full` = everything, lock-serialised. `ci` = full plus the project's own CI
+# entry point (`package.json` script `ci`, or `make ci`) when one exists. Suites run once per layer,
+# after the reviewers are silent (the gate) — never per fix.
+#
+# Concurrency is capped so a long unattended run does not starve the machine it is running on.
+# Test runners are bounded and forced to exit: an unbounded runner that leaks a handle outlives
+# the session, is reparented to init, and holds its memory indefinitely.
+set -euo pipefail
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+REPO_DIR="."; TIMEOUT=900; JOBS=""; SCOPE="full"; PATHS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo-dir) REPO_DIR="${2-}"; shift 2 ;;
+    --timeout)  TIMEOUT="${2-}"; shift 2 ;;
+    --jobs)     JOBS="${2-}"; shift 2 ;;
+    --scope)    SCOPE="${2-}"; shift 2 ;;
+    --paths)    shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do PATHS+=("$1"); shift; done ;;
+    *) echo "run-checks: unknown argument: $1" >&2; exit 5 ;;
+  esac
+done
+command -v jq >/dev/null 2>&1 || { echo "run-checks: jq is required" >&2; exit 5; }
+case "$SCOPE" in quick|related|full|ci) : ;; *) echo "run-checks: --scope must be quick, related, full or ci" >&2; exit 5 ;; esac
+CI=0; [ "$SCOPE" = ci ] && { CI=1; SCOPE=full; }
+T0=$(date +%s)
+cd "$REPO_DIR" || { echo "run-checks: cannot enter $REPO_DIR" >&2; exit 5; }
+
+# 25% of available threads, never zero. nproc honours cgroup limits, so this is correct in a
+# container too.
+if [ -z "$JOBS" ]; then
+  TOTAL="$(nproc 2>/dev/null || echo 4)"
+  JOBS=$(( TOTAL / 4 )); [ "$JOBS" -lt 1 ] && JOBS=1
+fi
+
+# One gate at a time across the whole repository, including its worktrees. Layers are reviewed in
+# parallel worktrees, and N concurrent gates each at 25% would take the machine; the lock keeps the
+# cap a cap. The lock lives in the common git dir so every worktree sees the same one.
+# Only the test tier takes the lock. Lint and typecheck are short, and serialising them behind a
+# five-minute test run put 24 layers' gates in a single queue: 69 minutes before the first review in
+# a real run, and every post-fix gate afterwards waiting on someone else's tests.
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo /tmp)"
+# Quick checks take the same lock (SARP_QUICK_LOCK=0 opts out): on a shared machine every check runs
+# one at a time, so N layers' typechecks never stack on top of each other.
+if [ "${SARP_QUICK_LOCK:-1}" = 1 ] && [ "$SCOPE" = quick ]; then
+  exec 9>"$COMMON/split-and-review.checks.lock"
+  flock -w "$TIMEOUT" 9 || { echo "run-checks: could not take the checks lock within ${TIMEOUT}s" >&2; exit 5; }
+fi
+if [ "$SCOPE" = full ] || [ "$SCOPE" = related ]; then
+  exec 9>"$COMMON/split-and-review.checks.lock"
+  flock -w "$TIMEOUT" 9 || { echo "run-checks: could not take the checks lock within ${TIMEOUT}s" >&2; exit 5; }
+  # A suite costs ~1.8 GiB, and the harness kills a background task once os.freemem() is under 1 GiB.
+  # With other runs' reviews on the same host, start the suite only when the floor holds (same floor
+  # as sarp-launch-round); waiting a minute is cheaper than losing the gate and the round behind it.
+  MIN_FREE="${SARP_MIN_FREE_GIB:-2}"; MIN_AVAIL="${SARP_MIN_AVAIL_GIB:-4}"; deadline=$(( $(date +%s) + TIMEOUT ))
+  until awk -v f="$MIN_FREE" -v a="$MIN_AVAIL" '/^MemFree:/{mf=$2/1048576} /^MemAvailable:/{ma=$2/1048576} END{exit (mf>=f && ma>=a)?0:1}' <(sarp_meminfo); do
+    [ "$(date +%s)" -lt "$deadline" ] || { echo "run-checks: memory stayed under the floor (free>=${MIN_FREE} avail>=${MIN_AVAIL} GiB) for ${TIMEOUT}s" >&2; exit 5; }
+    sleep 30
+  done
+fi
+
+STRAY_BEFORE="$(pgrep -c -f 'jest|vitest|pytest' 2>/dev/null || true)"; STRAY_BEFORE="${STRAY_BEFORE:-0}"
+
+RESULTS="[]"
+add() { # add <name> <cmd> <exit> <secs> <tail>
+  RESULTS="$(jq -c --arg n "$1" --arg c "$2" --argjson e "$3" --argjson d "$4" --arg o "$5" \
+    '. + [{name:$n, cmd:$c, exit:$e, seconds:$d, output_tail:$o}]' <<<"$RESULTS")"
+}
+
+run() { # run <name> <cmd...>
+  local name="$1"; shift
+  local start; start=$(date +%s); local out rc=0
+  out="$(timeout --kill-after=15s "$TIMEOUT" nice -n 19 "$@" 2>&1)" || rc=$?
+  add "$name" "$*" "$rc" "$(( $(date +%s) - start ))" "$(printf '%s' "$out" | tail -c 800)"
+  [ "$rc" -eq 0 ] || return 1
+}
+
+FAILED=0
+has() { command -v "$1" >/dev/null 2>&1; }
+pkg() { [ -f package.json ] && jq -e --arg s "$1" '.scripts[$s] // empty' package.json >/dev/null 2>&1; }
+
+if [ -f package.json ]; then
+  PM=npm; [ -f bun.lock ] || [ -f bun.lockb ] && PM=bun; [ -f pnpm-lock.yaml ] && PM=pnpm; [ -f yarn.lock ] && PM=yarn
+  # pnpm >= 7 forwards a literal `--` to the script, which jest then reads as a test path pattern.
+  SEP=--; [ "$PM" = pnpm ] && SEP=
+  # SvelteKit and similar projects name these `check` and `test:unit`; fall back to them.
+  TC=typecheck; pkg typecheck || { pkg check && TC=check; }
+  TS=test; pkg test || { pkg test:unit && TS=test:unit; }
+  for s in $TC lint; do pkg "$s" && { run "$s" "$PM" run "$s" || FAILED=1; }; done
+  if [ "$SCOPE" = full ] && pkg "$TS"; then
+    # --maxWorkers caps jest and vitest alike; --forceExit stops a leaked handle from hanging a jest run.
+    # vitest (5+) rejects --forceExit as an unknown option and exits before running anything.
+    FORCE_EXIT=--forceExit; [ -x node_modules/.bin/vitest ] && FORCE_EXIT=
+    # A tree with no test files yet (a lower layer of a stack) is "no checks", not a failure: vitest exits 1
+    # on "No test files found" unless told otherwise. Passed on the command line, never written to the project.
+    [ -x node_modules/.bin/vitest ] && FORCE_EXIT=--passWithNoTests
+    # A script that already caps workers (e.g. `vitest run --maxWorkers=4`) must not get a second
+    # --maxWorkers: vitest 5 rejects a repeated option ("Expected a single value") and runs nothing.
+    CAP=--maxWorkers="$JOBS"; jq -r --arg s "$TS" '.scripts[$s]' package.json | grep -q -- '--maxWorkers' && CAP=
+    # A project-specific suite command overrides the default: SARP_TEST_CMD, else the one line in
+    # <git-common-dir>/split-and-review.test-cmd. Run with bash -c in the layer worktree.
+    TEST_CMD="${SARP_TEST_CMD:-}"; [ -z "$TEST_CMD" ] && [ -s "$COMMON/split-and-review.test-cmd" ] && TEST_CMD="$(head -1 "$COMMON/split-and-review.test-cmd")"
+    if [ -n "$TEST_CMD" ]; then
+      run test env CI=1 SARP_JOBS="$JOBS" bash -c "$TEST_CMD" || FAILED=1
+    else
+      # Playwright takes --workers, not --maxWorkers, and rejects the unknown option.
+      jq -r --arg s "$TS" '.scripts[$s]' package.json | grep -qE 'playwright|test:e2e' && [ -x node_modules/.bin/playwright ] \
+        && { CAP=--workers="$JOBS"; FORCE_EXIT=; }
+      run test env CI=1 "$PM" run "$TS" $SEP $CAP $FORCE_EXIT || FAILED=1
+    fi
+  elif [ "$SCOPE" = related ] && pkg "$TS" && [ "${#PATHS[@]}" -gt 0 ]; then
+    # Only the tests that import the changed files. vitest: `related <files>`; jest: --findRelatedTests.
+    if [ -x node_modules/.bin/vitest ]; then
+      run test-related env CI=1 node_modules/.bin/vitest related "${PATHS[@]}" --run --maxWorkers="$JOBS" || FAILED=1
+    else
+      run test-related env CI=1 "$PM" run "$TS" $SEP --findRelatedTests "${PATHS[@]}" --maxWorkers="$JOBS" --forceExit || FAILED=1
+    fi
+  fi
+fi
+if [ -f Cargo.toml ] && has cargo; then
+  run cargo-check cargo check --jobs "$JOBS" || FAILED=1
+  [ "$SCOPE" = full ] && { run cargo-test cargo test --jobs "$JOBS" -- --test-threads="$JOBS" || FAILED=1; }
+fi
+if [ -f go.mod ] && has go; then
+  run go-vet go vet ./... || FAILED=1
+  [ "$SCOPE" = full ] && { run go-test go test -p "$JOBS" -parallel "$JOBS" ./... || FAILED=1; }
+fi
+if { [ -f pyproject.toml ] || [ -f tox.ini ] || [ -f setup.cfg ]; }; then
+  has ruff && { run ruff ruff check . || FAILED=1; }
+  has mypy && { run mypy mypy . || FAILED=1; }
+  [ "$SCOPE" = full ] && has pytest && { run pytest pytest -n "$JOBS" -q || FAILED=1; }
+fi
+if [ -f Makefile ] && has make; then
+  for t in typecheck lint; do
+    grep -qE "^$t:" Makefile && { run "make-$t" make "$t" || FAILED=1; }
+  done
+  [ "$SCOPE" = full ] && grep -qE '^test:' Makefile && { run make-test make test -j "$JOBS" || FAILED=1; }
+fi
+if [ "$CI" -eq 1 ]; then
+  if pkg ci; then run ci env CI=1 "$PM" run ci || FAILED=1
+  elif [ -f Makefile ] && has make && grep -qE '^ci:' Makefile; then run make-ci make ci -j "$JOBS" || FAILED=1
+  fi
+  SCOPE=ci
+fi
+
+# A runner this script started must never outlive it. Report a leak; never kill a process that was
+# already running before the script started, which may be the user's own.
+STRAY_AFTER="$(pgrep -c -f 'jest|vitest|pytest' 2>/dev/null || true)"; STRAY_AFTER="${STRAY_AFTER:-0}"
+LEAKED=$(( STRAY_AFTER > STRAY_BEFORE ? STRAY_AFTER - STRAY_BEFORE : 0 ))
+
+jq -n --argjson r "$RESULTS" --argjson jobs "$JOBS" --arg scope "$SCOPE" --argjson total "$(( $(date +%s) - T0 ))" \
+      --argjson leaked "$LEAKED" --argjson failed "$FAILED" '
+  { status: (if ($r | length) == 0 then "no_checks_found"
+             elif $failed == 1 then "failed" else "passed" end),
+    jobs: $jobs, scope: $scope, ran: ($r | length), total_seconds: $total,
+    leaked_runners: $leaked,
+    failures: ($r | map(select(.exit != 0)) | map(.name)),
+    checks: $r }'
+[ "$FAILED" -eq 0 ] || exit 1

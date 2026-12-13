@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# codex-review — one Codex review of HEAD against a base ref, as one JSON object on stdout.
+#
+#   codex-review (--base <ref> | --commit <sha>) [--home <dir>] [--declined-file <f>] [--no-steer]
+#                [--fix-floor P2|P3] [--repo-dir <path>] [--timeout <sec>] [--title <text>]
+#
+# --fix-floor P3 (what a run with config.fix_priority P3 passes) steers Codex to report P3 as well.
+#
+# Exit 0 = a review completed (with or without findings). 3 = the ChatGPT usage limit is reached
+# (status rate_limited). 4 = precondition failure. 5 = tool error (codex failed, timed out, produced
+# no message, or reported a base it could not resolve). 6 = transient failure (throttle, overload,
+# dropped stream; status transient — retry later). Callers gate on .status, never on the exit code alone.
+
+set -euo pipefail
+
+BASE=""
+REPO_DIR="$PWD"
+TIMEOUT=900    # measured 2026-09-08: steered rounds median 36-60 s, p95 <= 111 s outside monorepos;
+               # one large monorepo's median is ~5 min. --timeout overrides for such trees.
+COMMIT=""; HOME_DIR=""; DECLINED=""; STEER=1; FLOOR=P2
+TITLE=""
+
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+BASE_SHA=""
+STATUS="error"
+DEGRADED=false
+ERR=""
+ERR_KIND=""
+SUMMARY=""
+FINDINGS="[]"
+
+emit() {
+  jq -n \
+    --arg base "$BASE" \
+    --arg base_sha "$BASE_SHA" \
+    --arg status "$STATUS" \
+    --arg summary "$SUMMARY" \
+    --arg error "$ERR" \
+    --arg error_kind "$ERR_KIND" \
+    --argjson findings "$FINDINGS" \
+    --argjson degraded "$DEGRADED" \
+    '{tool: "codex",
+      status: $status,
+      degraded: $degraded,
+      base: $base,
+      base_sha: $base_sha,
+      finding_count: ($findings | length),
+      findings: $findings,
+      raw_summary: $summary,
+      error: (if $error == "" then null else $error end),
+      error_kind: (if $error_kind == "" then null else $error_kind end)}'
+}
+
+die() { # die <exit-code> <error_kind> <message>
+  STATUS="error"; ERR_KIND="$2"; ERR="$3"
+  echo "codex-review: $3" >&2
+  emit
+  exit "$1"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base)     BASE="${2:-}"; shift 2 ;;
+    --repo-dir) REPO_DIR="${2:-}"; shift 2 ;;
+    --timeout)  TIMEOUT="${2:-}"; shift 2 ;;
+    --title)    TITLE="${2:-}"; shift 2 ;;
+    --commit)   COMMIT="${2:-}"; shift 2 ;;        # review one commit (the post-fix check) instead of base..HEAD
+    --home)     HOME_DIR="${2:-}"; shift 2 ;;      # per-run CODEX_HOME to build; hermetic + steered
+    --declined-file) DECLINED="${2:-}"; shift 2 ;; # titles already adjudicated, one per line, for the rules
+    --no-steer) STEER=0; shift ;;
+    --fix-floor) FLOOR="${2:-P2}"; shift 2 ;;      # P3 = report P3 findings too (config.fix_priority P3)
+    *) die 4 precondition "unknown argument: $1" ;;
+  esac
+done
+
+command -v jq >/dev/null 2>&1 || { echo "codex-review: jq is required" >&2; exit 4; }
+[ -n "$BASE" ] || [ -n "${COMMIT:-}" ] || die 4 precondition "--base <ref> or --commit <sha> is required"
+command -v codex >/dev/null 2>&1 || die 4 precondition "codex is not on PATH"
+case "$TIMEOUT" in ''|*[!0-9]*) die 4 precondition "--timeout must be whole seconds, got: $TIMEOUT" ;; esac
+
+REPO_ROOT="$(git -C "$REPO_DIR" rev-parse --show-toplevel 2>/dev/null)" \
+  || die 4 precondition "not a git repository: $REPO_DIR"
+cd "$REPO_ROOT"   # codex exec review has no -C/--cd/--add-dir; it reviews the process cwd
+
+# Codex diffs merge-base -> WORKING TREE (openai/codex#17160), so an uncommitted edit is silently
+# attributed to this layer. Untracked files sit outside that diff: they are reported, not refused.
+DIRTY="$(git status --porcelain --untracked-files=no)"
+[ -z "$DIRTY" ] || die 4 dirty_worktree "worktree has uncommitted tracked changes; commit or stash first:
+$DIRTY"
+UNTRACKED="$(git ls-files --others --exclude-standard | wc -l)"
+[ "$UNTRACKED" -eq 0 ] || echo "codex-review: note: $UNTRACKED untracked file(s) present" >&2
+
+# codex exits 0 on a base it cannot resolve, which is indistinguishable from a clean review, so
+# git resolves the ref here and codex is handed the commit SHA it produced (--base takes either).
+# Ref resolution then cannot differ between the two, and a base this repo does not have fails now,
+# loudly, instead of becoming a silently substituted diff.
+if [ -n "${COMMIT:-}" ]; then
+  COMMIT_SHA="$(git rev-parse --verify --quiet "${COMMIT}^{commit}")" || die 4 unresolved_base "commit does not resolve: $COMMIT"
+  BASE_SHA=""
+else
+  BASE_SHA="$(git rev-parse --verify --quiet "${BASE}^{commit}")" \
+    || die 4 unresolved_base "base ref does not resolve to a commit: $BASE"
+  git merge-base HEAD "$BASE_SHA" >/dev/null 2>&1 \
+    || die 4 unresolved_base "no merge base between HEAD and $BASE; codex cannot compute a review diff"
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+RAW="$WORK/events.jsonl"
+CODEX_ERR="$WORK/codex.stderr"
+
+# --json exists only on `codex exec review`, never on top-level `codex review`.
+# </dev/null is mandatory: without it codex exec blocks on stdin until killed.
+# No PROMPT argument: it is mutually exclusive with --base at parse time.
+# No --output-schema: the review subcommand accepts it and silently ignores it.
+# A per-run CODEX_HOME makes the review hermetic and steerable. The user's real home starts 23 MCP
+# servers and several plugins on every review and executes their skills mid-review; a minimal home
+# starts nothing. Its AGENTS.md `## Code Review Rules` is the ONLY channel that steers
+# `codex exec review` (a PROMPT argument is rejected alongside --base), and it works: verified
+# 2026-09-05, a review told "already adjudicated, do not report X" did not report X, reported the asked-for priorities
+# only, and finished in 27 s where the unsteered run raised 8 findings over several minutes.
+# Never pass --ignore-rules here: it would discard exactly that file.
+if [ -n "$HOME_DIR" ]; then
+  mkdir -p "$HOME_DIR"
+  [ -e "$HOME_DIR/auth.json" ] || ln -s "${CODEX_HOME:-$HOME/.codex}/auth.json" "$HOME_DIR/auth.json"
+  printf 'model = "gpt-6-astra"\nmodel_reasoning_effort = "medium"\n' > "$HOME_DIR/config.toml"
+  if [ "$STEER" -eq 1 ]; then
+    {
+      echo '## Code Review Rules'
+      PDEF='P0 = security hole, data loss or corruption, crash, wrong data written. P1 = wrong behaviour a caller can actually reach, silent failure, broken contract. P2 = a correctness risk the diff introduced with a plausible but not demonstrated failure: an error path the new code does not handle, a resource or lock it leaves unreleased, validation it omits, an assumption it does not check.'
+      if [ "$FLOOR" = P3 ]; then
+        echo "- Report P0, P1, P2 and P3 findings, and only in code this diff changed. $PDEF P3 = a real, low-impact problem in the changed code with a concrete fix: a misleading name, dead or duplicated code, a comment that contradicts the code, a needless cost with an obviously cheaper form, an inconsistency with the conventions of the surrounding code, a missing test for a branch this diff added. Do NOT report pure taste (two equivalent idioms, formatting a linter accepts), and never a problem that already existed before this diff."
+        echo '- Ignore copy: wording of labels, messages, docstrings, README/docs prose, translations, typos.'
+        echo '- Report ONLY defects this diff introduces or exposes. A pre-existing problem in code the diff does not touch is out of scope even when real: do not report it. Anchor every finding on a changed line.'
+        echo '- Label every finding [P0], [P1], [P2] or [P3]. For P0-P2 give the concrete failure scenario (inputs -> wrong result); for P3 name what is wrong and the change that fixes it. Name the changed line either way.'
+      else
+        echo "- Report ONLY P0, P1 and P2 findings, and only in code this diff changed. $PDEF Do NOT report P3: style, naming, comments, docs, wording, tests-only suggestions, performance without a measured problem, and never a problem that already existed before this diff."
+        echo '- Ignore copy: wording of labels, messages, comments, docstrings, README/docs prose, translations, typos.'
+        echo '- Report ONLY defects this diff introduces or exposes. A pre-existing problem in code the diff does not touch is out of scope even when real: do not report it. Anchor every finding on a changed line.'
+        echo '- Label every finding [P0], [P1] or [P2] and give the concrete failure scenario (inputs -> wrong result), and name the changed line that causes it.'
+      fi
+      if [ -n "$DECLINED" ] && [ -s "$DECLINED" ]; then
+        echo '- The following were already adjudicated in earlier rounds. Do NOT report them again, reworded or otherwise:'
+        sed 's/^/  - /' "$DECLINED"
+      fi
+    } > "$HOME_DIR/AGENTS.md"
+  else
+    rm -f "$HOME_DIR/AGENTS.md"
+  fi
+  export CODEX_HOME="$HOME_DIR"
+  set -- codex exec review --json --ephemeral --model gpt-6-astra -c 'model_reasoning_effort="medium"'
+else
+  set -- codex exec review --json --ephemeral --ignore-user-config --ignore-rules --model gpt-6-astra -c 'model_reasoning_effort="medium"'
+fi
+if [ -n "${COMMIT:-}" ]; then set -- "$@" --commit "$COMMIT_SHA"; else set -- "$@" --base "$BASE_SHA"; fi
+[ -z "$TITLE" ] || set -- "$@" --title "$TITLE"
+
+RC=0
+timeout --kill-after=10s "$TIMEOUT" "$@" </dev/null >"$RAW" 2>"$CODEX_ERR" || RC=$?
+
+if [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ]; then
+  die 5 timeout "codex did not finish within ${TIMEOUT}s"
+fi
+# Failure text lives in the EVENT STREAM (`turn.failed`, and `error` items), not on stderr: the
+# observed exit-1 failures left stderr empty and the wrapper reported "codex exited 1: " with nothing
+# after the colon. Read both before deciding what the failure was. Three outcomes:
+#   rate_limited (exit 3)  "You've hit your usage limit" — the ChatGPT plan's window; the run pauses
+#   transient    (exit 6)  a 429, an overloaded server, a dropped or exhausted stream retry — the
+#                          launcher retries the round with backoff; the orchestrator never sees it
+#   error        (exit 5)  anything else
+# Only a failed run reaches here, so review prose about rate limiting can never trip it.
+fail_text() {
+  { cat "$CODEX_ERR"
+    jq -R -r 'fromjson? | select(.type=="turn.failed") | (.error.message // .error // "") | tostring' "$RAW"
+    jq -R -r 'fromjson? | select(.type=="item.completed") | .item | select(.type=="error") | .message // ""' "$RAW"
+  } 2>/dev/null | tr '\n' ' '
+}
+classify_failure() { # classify_failure <context>
+  local t; t="$(fail_text)"
+  if grep -qiE "hit your usage limit|usage limit" <<<"$t"; then
+    STATUS="rate_limited"; ERR_KIND="usage_limit"; ERR="ChatGPT usage limit reached; not a clean round: $(head -c 200 <<<"$t")"
+    echo "codex-review: $ERR" >&2; emit; exit 3
+  fi
+  if grep -qiE "rate limit|too many requests|overloaded|(^|[^0-9])(429|5[0-9][0-9])([^0-9]|$)|stream disconnected|retry limit|reconnect|connection (reset|refused|error|closed)|timed out|temporarily|unavailable|network|dns|tls|unexpected eof" <<<"$t"; then
+    STATUS="transient"; ERR_KIND="transient"; ERR="retryable failure ($1): $(head -c 200 <<<"$t")"
+    echo "codex-review: $ERR" >&2; emit; exit 6
+  fi
+  die 5 tool_error "$1: $(head -c 300 <<<"$t")"
+}
+[ "$RC" -eq 0 ] || classify_failure "codex exited $RC"
+
+# `error` items carry environment warnings (plugin hook clamping and the like) on runs that
+# succeed normally. They are diagnostics, never a failed review.
+jq -R -r 'fromjson? | select(.type == "item.completed") | .item
+          | select(.type == "error") | "codex note: " + .message' "$RAW" | sort -u >&2 || true
+
+MSG="$(jq -R 'fromjson? | select(.type == "item.completed") | .item
+              | select(.type == "agent_message") | .text' "$RAW" | jq -s -r 'last // ""')"
+[ -n "$MSG" ] || classify_failure "codex emitted no agent_message; nothing was reviewed"
+
+# Findings are markdown, one per header line:
+#   - [P1] <title> — /abs/path.js:12-14
+#     <body, indented two spaces, one or more lines>
+# The separator is an em dash (U+2014) with a space on each side. Body lines are joined with
+# newlines; a blank line between two indented lines is kept as a paragraph break.
+US=$'\037'; RS=$'\036'
+records=""
+pri=""; title=""; path=""; s=""; e=""; body=""; blanks=0
+flush() {
+  [ -n "$pri" ] || return 0
+  records+="${pri}${US}${title}${US}${path}${US}${s}${US}${e}${US}${body}${RS}"
+  pri=""; title=""; path=""; s=""; e=""; body=""; blanks=0
+}
+while IFS= read -r line; do
+  line="${line//$US/ }"; line="${line//$RS/ }"
+  if [[ $line =~ ^-[[:space:]]\[(P[0-9]+)\][[:space:]](.+)$ ]]; then
+    head_pri="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"
+    loc="${rest##*" — "}"; head_title="${rest%" — "*}"
+    if [ "$loc" != "$rest" ] && [[ $loc =~ ^(.+):([0-9]+)-([0-9]+)$ ]]; then
+      flush
+      pri="$head_pri"; title="$head_title"
+      path="${BASH_REMATCH[1]}"; s="${BASH_REMATCH[2]}"; e="${BASH_REMATCH[3]}"
+      continue
+    fi
+  fi
+  [ -n "$pri" ] || continue
+  if [[ -z ${line//[[:space:]]/} ]]; then
+    blanks=$((blanks + 1))
+  elif [[ $line == "  "* ]]; then
+    if [ -n "$body" ]; then
+      body+=$'\n'
+      while [ "$blanks" -gt 0 ]; do body+=$'\n'; blanks=$((blanks - 1)); done
+    fi
+    blanks=0
+    body+="${line#  }"
+  else
+    flush
+  fi
+done <<< "$MSG"
+flush
+
+FINDINGS="$(printf '%s' "$records" | jq -Rs --arg root "$REPO_ROOT" '
+  split("\u001e") | map(select(length > 0) | split("\u001f")) | map({
+    priority:   .[0],
+    title:      .[1],
+    file:       (.[2] | if startswith($root + "/") then .[($root | length + 1):] else . end),
+    start_line: (.[3] | tonumber),
+    end_line:   (.[4] | tonumber),
+    body:       .[5]})')"
+COUNT="$(printf '%s' "$FINDINGS" | jq 'length')"
+
+# The prose above the first finding. codex reports a base it could not use here, and nowhere else.
+SUMMARY="$(printf '%s\n' "$MSG" | awk '
+  /^- \[P[0-9]+\] /        { exit }
+  /^Full review comments:/ { exit }
+  /^Review comments?:/     { exit }
+                           { print }' | sed -e 's/[[:space:]]*$//')"
+
+# Defence in depth for anything that still makes codex review a range other than the one asked
+# for. It says so in the summary prose, in wording that varies run to run: observed forms include
+# "A merge base and review diff cannot be computed", "The requested branch ... do not exist", and
+# "<ref> has no local ref or configured upstream, so the review used ...". Either way it is an
+# error, never a result: with no findings it would satisfy the loop's termination rule, and with
+# findings it would attribute another range's defects to this layer. Only the summary is searched,
+# so a finding whose own body says "does not exist" cannot trip it.
+if printf '%s\n' "$SUMMARY" | grep -qiE \
+     '(cannot|could not) be computed|no (local |such |matching )?refs?\b|unknown revision|\b(branch|base|ref|revision|commit)\b[^.]*(does not exist|do not exist|not found|could not be resolved)'; then
+  FINDINGS="[]"
+  die 5 unresolved_base "codex did not review against base '$BASE' ($BASE_SHA); it reported the range unresolved and diffed something else, so $COUNT finding(s) were discarded: $(printf '%s' "$SUMMARY" | tr '\n' ' ' | head -c 300)"
+fi
+
+# A completed review that saw less than it should have is not a clean round: the summary says it
+# could not finish or read something, or a silent empty result with complaints on stderr.
+if printf '%s\n' "$SUMMARY" | grep -qiE 'truncat|unable to (complete|finish|review)|could not (read|open|access|complete)|context (window|limit)|ran out of|incomplete review|partial review'; then
+  DEGRADED=true
+elif [ "$COUNT" -eq 0 ] && [ "$(wc -c < "$RAW")" -lt 200 ] && [ -s "$CODEX_ERR" ]; then
+  DEGRADED=true
+fi
+[ "$DEGRADED" = false ] || echo "codex-review: degraded review (summary or empty output suggests it saw less than the diff)" >&2
+
+# No findings and no complaint about the base: a real review that found nothing.
+STATUS="completed"
+echo "codex-review: base=$BASE findings=$COUNT" >&2
+emit

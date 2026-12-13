@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+#
+# stack-check - assert every structural invariant of a split-and-review-pr stack.
+#
+#   stack-check --state <path-to-state.json> [--json]
+#
+# Exit 0 when every check passed, 1 when any check FAILED, 2 when the checks could not
+# be run at all (bad arguments, unreadable state, jq missing, not a git repository).
+# A SKIP never fails the run. Every check always runs: the first failure does not abort
+# the rest, so one invocation shows the whole picture.
+#
+# `references/state.md` owns the schema. The fields read here are config.repo_root, config.stack_root_sha
+# (or config.integration_branch), config.oracle_tag, config.oracle_sha, config.feature_branch, each
+# layer's name / branch / base / pr_number, and each ledger entry's verdict / fix_commit / fix_subject /
+# fingerprint. Every git command runs in config.repo_root — the checkout the run started in — whatever
+# the cwd; the ISOLATION check fails when any other checkout of the repository holds something this
+# run owns, which is how a run that wandered into the primary checkout is caught.
+#
+# Read-only on every ref the run owns. The single write is RECONSTRUCTION's replay, which
+# happens on a throwaway branch in a throwaway worktree, both removed by the EXIT trap on
+# every path including a failed replay and an interrupt.
+
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: stack-check --state <path-to-state.json> [--json]
+
+  --state <path>   the run's state.json, carrying the layer map, oracle and ledger
+  --json           emit one machine-readable object instead of the table
+
+Exit 0 all checks passed, 1 a check failed, 2 the checks could not be run.
+USAGE
+}
+
+die() { printf 'stack-check: %s\n' "$1" >&2; exit 2; }
+
+STATE=""
+JSON=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --state)   STATE="${2-}"; shift 2 ;;
+    --state=*) STATE="${1#*=}"; shift ;;
+    --json)    JSON=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)         usage >&2; die "unknown argument: $1" ;;
+  esac
+done
+
+command -v jq >/dev/null 2>&1 || die "jq is required to read state.json"
+[ -n "$STATE" ] || { usage >&2; die "missing --state"; }
+[ -r "$STATE" ] || die "cannot read state file: $STATE"
+jq -e . "$STATE" >/dev/null 2>&1 || die "state file is not valid JSON: $STATE"
+# Work from the run checkout. A cwd in another checkout of the same repository would make CLEAN-TREE
+# and NO-WORKTREE describe the wrong tree, and would be the very drift ISOLATION exists to catch.
+REPO_ROOT=$(jq -r '.config.repo_root // ""' "$STATE")
+if [ -n "$REPO_ROOT" ]; then
+  [ -d "$REPO_ROOT" ] || die "config.repo_root does not exist: $REPO_ROOT"
+  cd "$REPO_ROOT"
+fi
+git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+FEATURE=$(jq -r '.config.feature_branch // ""' "$STATE")
+
+# The stack root: the trunk commit the layers were built on (local mode), or the integration
+# branch (prs:on). Either is what layer 1 must descend from.
+ROOT=$(jq -r '.config.stack_root_sha // .config.integration_branch // ""' "$STATE")
+ORACLE_TAG=$(jq -r '.config.oracle_tag // ""' "$STATE")
+ORACLE_SHA=$(jq -r '.config.oracle_sha // ""' "$STATE")
+mapfile -t L_NAME   < <(jq -r '.layers[]? | .name // .branch' "$STATE")
+mapfile -t L_BRANCH < <(jq -r '.layers[]? | .branch' "$STATE")
+mapfile -t L_BASE   < <(jq -r '.layers[]? | .base' "$STATE")
+mapfile -t L_PR     < <(jq -r '.layers[]? | (.pr_number // "")' "$STATE")
+[ "${#L_BRANCH[@]}" -gt 0 ] || die "state records no layers: $STATE"
+TOP="${L_BRANCH[-1]}"
+
+SCRATCH_BRANCH="sarp-stack-check-tmp-$$"
+TMPROOT=""
+SCRATCH_DIR=""
+cleanup() {
+  if [ -n "$SCRATCH_DIR" ]; then git worktree remove --force "$SCRATCH_DIR" >/dev/null 2>&1 || true; fi
+  if [ -n "$TMPROOT" ]; then rm -rf "$TMPROOT" || true; fi
+  git branch -D "$SCRATCH_BRANCH" >/dev/null 2>&1 || true
+  git worktree prune >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+R_NAME=(); R_RESULT=(); R_DETAIL=()
+record() {
+  R_NAME+=("$1"); R_RESULT+=("$2")
+  R_DETAIL+=("$(printf '%s' "$3" | tr '\n\t' '  ' | cut -c1-220)")
+}
+join() { local out="" x; for x in "$@"; do out="${out:+$out; }$x"; done; printf '%s' "$out"; }
+exists() { git rev-parse --verify -q "$1^{commit}" >/dev/null 2>&1; }
+
+# ---- 0. LAYER-SIZE --------------------------------------------------------
+# The goal band is 0.75x to 1.25x loc_target (300-500). A layer above it, up to 3x (1,200), is allowed when
+# its context cannot be split, and the plan must say why on the layer (`size_reason`). A layer over the
+# band with no reason is the failure: a 60-layer run kept 28 layers over 800 lines by accident (max
+# 2,465), and those drew the longest reviews of the run. Past the maximum a layer passes only as one
+# indivisible unit, said so explicitly: a `size_reason` that starts `indivisible:`.
+# config.loc_band_top / loc_max are written by `sarp-state init`; a state without them was planned under
+# the earlier 2x band with no maximum and is checked against that.
+LOC_T=$(jq -r '.config.loc_target // 400' "$STATE")
+CEIL=$(jq -r '.config.loc_band_top // empty' "$STATE"); LOC_MAX=$(jq -r '.config.loc_max // empty' "$STATE")
+[[ "$CEIL" =~ ^[0-9]+$ ]] || CEIL=$((LOC_T*2))
+[[ "$LOC_MAX" =~ ^[0-9]+$ ]] || LOC_MAX=0
+overmax=$(jq -r --argjson m "$LOC_MAX" 'if $m == 0 then "" else [.layers[] | select((.loc // 0) > $m and (((.size_reason // "") | test("^\\s*indivisible:"; "i")) | not)) | "\(.branch // .name)=\(.loc)"] | join("; ") end' "$STATE")
+unjustified=$(jq -r --argjson c "$CEIL" '[.layers[] | select((.loc // 0) > $c and ((.size_reason // "") | length) == 0) | "\(.branch // .name)=\(.loc)"] | join("; ")' "$STATE")
+justified=$(jq -r --argjson c "$CEIL" '[.layers[] | select((.loc // 0) > $c and ((.size_reason // "") | length) > 0) | "\(.branch // .name)=\(.loc)"] | join("; ")' "$STATE")
+ENFORCE=$(jq -r '.config.layer_ceiling_enforced // false' "$STATE")
+# Runs planned before this check existed carry no flag: report, never fail them mid-run.
+if [ -z "$unjustified" ] && [ -z "$overmax" ]; then record LAYER-SIZE PASS "every layer within the band ($CEIL lines)${justified:+ or larger with a recorded size_reason: $justified}"
+elif [ "$ENFORCE" = true ]; then record LAYER-SIZE FAIL "${overmax:+over the $LOC_MAX-line maximum (split it, or size_reason 'indivisible: ...'): $overmax. }${unjustified:+over $CEIL lines with no size_reason on the layer: $unjustified}"
+else record LAYER-SIZE SKIP "advisory (not enforced for this run): ${overmax:+over the $LOC_MAX-line maximum: $overmax. }${unjustified:+over $CEIL with no size_reason: $unjustified}"; fi
+
+# ---- 1. ANCESTRY -----------------------------------------------------------
+# A break here means the upper PR re-shows the whole diff of the layer below it.
+broken=(); missing=()
+# A missing layer branch is reported by the per-layer loop, so this arm only ever
+# blames the stack root for its own absence.
+if [ -z "$ROOT" ]; then
+  missing+=("neither config.stack_root_sha nor config.integration_branch set in state")
+elif ! exists "$ROOT"; then
+  missing+=("$ROOT (stack root)")
+elif exists "${L_BRANCH[0]}"; then
+  git merge-base --is-ancestor "$ROOT" "${L_BRANCH[0]}" || broken+=("stack root ${ROOT:0:12} not ancestor of ${L_BRANCH[0]}")
+fi
+for i in "${!L_BRANCH[@]}"; do
+  b="${L_BRANCH[$i]}"; base="${L_BASE[$i]}"
+  if ! exists "$b"; then missing+=("$b"); continue; fi
+  if ! exists "$base"; then missing+=("$base (base of $b)"); continue; fi
+  git merge-base --is-ancestor "$base" "$b" || broken+=("$base not ancestor of $b")
+  # Only when the recorded base is not the layer below: that pair is already asserted
+  # above, and re-asserting it would report the same break twice.
+  if [ "$i" -gt 0 ] && [ "${L_BRANCH[$((i-1))]}" != "$base" ]; then
+    prev="${L_BRANCH[$((i-1))]}"
+    exists "$prev" || continue
+    git merge-base --is-ancestor "$prev" "$b" || broken+=("$prev not ancestor of $b")
+  fi
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  record ANCESTRY FAIL "unresolvable refs: $(join "${missing[@]}")"
+elif [ "${#broken[@]}" -gt 0 ]; then
+  record ANCESTRY FAIL "$(join "${broken[@]}")"
+else
+  record ANCESTRY PASS "stack root ${ROOT:0:12} and all ${#L_BRANCH[@]} layers form one ancestry chain"
+fi
+
+# ---- 2. NON-EMPTY ----------------------------------------------------------
+# A layer with zero commits over its base makes GitHub auto-close its PR as merged.
+empty=(); counts=()
+for i in "${!L_BRANCH[@]}"; do
+  b="${L_BRANCH[$i]}"; base="${L_BASE[$i]}"
+  n=$(git rev-list --count "$base..$b" 2>/dev/null || echo -1)
+  if [ "$n" -lt 0 ]; then empty+=("$b unresolvable against $base")
+  elif [ "$n" -eq 0 ]; then empty+=("$b has 0 commits over $base")
+  else counts+=("${L_NAME[$i]}=$n"); fi
+done
+if [ "${#empty[@]}" -gt 0 ]; then
+  record NON-EMPTY FAIL "$(join "${empty[@]}")"
+else
+  record NON-EMPTY PASS "commits over base: $(join "${counts[@]}")"
+fi
+
+# ---- 3. NO-WORKTREE --------------------------------------------------------
+# Propagation's --update-refs silently skips a branch held in another worktree, so this
+# has to fail before a rebase rather than be discovered from its wreckage afterwards.
+# The current worktree is excluded: a rebase switches away from whatever it has checked
+# out, so only a branch held elsewhere is at risk.
+declare -A HELD=()
+here=$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "")
+cur_wt=""
+while IFS= read -r line; do
+  case "$line" in
+    "worktree "*)          cur_wt="${line#worktree }" ;;
+    "branch refs/heads/"*) [ "$cur_wt" = "$here" ] || HELD["${line#branch refs/heads/}"]="$cur_wt" ;;
+  esac
+done < <(git worktree list --porcelain)
+seized=()
+for b in "${L_BRANCH[@]}"; do
+  [ -n "${HELD[$b]:-}" ] && seized+=("$b held by ${HELD[$b]}")
+done
+if [ "${#seized[@]}" -gt 0 ]; then
+  record NO-WORKTREE FAIL "$(join "${seized[@]}")"
+else
+  record NO-WORKTREE PASS "no layer branch is checked out in another worktree"
+fi
+
+# ---- 3b. ISOLATION ---------------------------------------------------------
+# The run owns exactly one checkout (config.repo_root) plus the layer worktrees it creates under
+# <parent>/.sarp-wt-<name>. Every other checkout of this repository — the primary checkout when the
+# run started in a linked worktree, a worktree manager's workspace, anything from `git worktree add` — is
+# someone else's and must not end up holding this run's branches or commits. Two real runs started in
+# a managed worktree drifted into the primary checkout: one left it detached on a layer commit, the
+# other switched it from main to a layer branch for the length of a rebase. A checkout that moved to
+# something unrelated is not this run's doing and is not failed.
+WT_ROOT="$(dirname "$here")/.sarp-wt-$(basename "$here")"
+declare -A OWNED_BRANCH=()
+for b in "${L_BRANCH[@]}"; do OWNED_BRANCH["$b"]=1; done
+[ -z "$FEATURE" ] || OWNED_BRANCH["$FEATURE"]=1
+owned_commit() { # a commit inside the stack: descends from the root, is reachable from the top
+  exists "$TOP" || return 1
+  git merge-base --is-ancestor "$1" "$TOP" 2>/dev/null || return 1
+  [ -z "$ROOT" ] || ! exists "$ROOT" || ! git merge-base --is-ancestor "$1" "$ROOT" 2>/dev/null
+}
+trespass=(); others=0
+cur_wt=""; cur_head=""; cur_branch=""
+flush_wt() {
+  [ -n "$cur_wt" ] || return 0
+  if [ "$cur_wt" != "$here" ] && [ "${cur_wt#"$WT_ROOT"/}" = "$cur_wt" ]; then
+    others=$((others+1))
+    if [ -n "$cur_branch" ] && [ -n "${OWNED_BRANCH[$cur_branch]:-}" ]; then
+      trespass+=("holds $cur_branch: $cur_wt")
+    elif [ -z "$cur_branch" ] && [ -n "$cur_head" ] && owned_commit "$cur_head"; then
+      trespass+=("detached at stack commit ${cur_head:0:12}: $cur_wt")
+    fi
+  fi
+  cur_wt=""; cur_head=""; cur_branch=""
+}
+while IFS= read -r line; do
+  case "$line" in
+    "worktree "*)          flush_wt; cur_wt="${line#worktree }" ;;
+    "HEAD "*)              cur_head="${line#HEAD }" ;;
+    "branch refs/heads/"*) cur_branch="${line#branch refs/heads/}" ;;
+  esac
+done < <(git worktree list --porcelain)
+flush_wt
+if [ -z "$here" ]; then
+  record ISOLATION SKIP "run checkout unknown (no config.repo_root and not inside a work tree)"
+elif [ "${#trespass[@]}" -gt 0 ]; then
+  record ISOLATION FAIL "another checkout carries this run's work — switch it back to what it held before: $(join "${trespass[@]}")"
+else
+  record ISOLATION PASS "$others other checkout(s) of this repository hold nothing of this run"
+fi
+
+# ---- 4. ORACLE -------------------------------------------------------------
+# The freeze is a tag because --update-refs rewrites branches and leaves tags alone.
+# A missing or moved tag means the run has lost the baseline it promised to preserve.
+ORACLE_REF=""
+if [ -z "$ORACLE_TAG" ] || [ -z "$ORACLE_SHA" ]; then
+  record ORACLE FAIL "state records no config.oracle_tag or config.oracle_sha"
+elif ! exists "refs/tags/$ORACLE_TAG"; then
+  record ORACLE FAIL "tag refs/tags/$ORACLE_TAG no longer exists; the run has lost its oracle"
+else
+  now=$(git rev-parse --verify -q "refs/tags/$ORACLE_TAG^{commit}")
+  want=$(git rev-parse --verify -q "$ORACLE_SHA^{commit}" || printf '%s' "")
+  if [ -z "$want" ]; then
+    record ORACLE FAIL "recorded oracle_sha $ORACLE_SHA no longer resolves; the tag is at $now"
+  elif [ "$now" != "$want" ]; then
+    record ORACLE FAIL "tag $ORACLE_TAG moved to $now, state records $want"
+  else
+    ORACLE_REF="refs/tags/$ORACLE_TAG"
+    record ORACLE PASS "$ORACLE_TAG still frozen at ${now:0:12}"
+  fi
+fi
+
+# ---- resolve the ledger's fix commits --------------------------------------
+# A propagation rebase replays a fix and changes its SHA, so a recorded fix_commit that
+# is no longer an ancestor of the top layer is stale rather than wrong. state.md keeps
+# fix_subject for exactly this: re-resolve by subject, and only give up when the subject
+# matches no commit or more than one. Replay order comes from the stack's own history,
+# never from ledger order, which is first-seen order.
+RANGE="$TOP"
+[ -n "$ROOT" ] && exists "$ROOT" && RANGE="$ROOT..$TOP"
+declare -A WANT=()
+FIX_UNRESOLVED=(); FIX_REHOMED=0; FIX_TOTAL=0
+if exists "$TOP"; then
+  while IFS=$'\t' read -r fsha fsubj fprint; do
+    [ -z "${fsha}${fsubj}" ] && continue
+    FIX_TOTAL=$((FIX_TOTAL+1))
+    if [ -n "$fsha" ] && exists "$fsha" && git merge-base --is-ancestor "$fsha" "$TOP" 2>/dev/null; then
+      WANT["$(git rev-parse "$fsha^{commit}")"]=1
+      continue
+    fi
+    hit=""
+    if [ -n "$fsubj" ]; then
+      hit=$(git log --format='%H' --fixed-strings --grep="$fsubj" "$RANGE" 2>/dev/null || printf '%s' "")
+    fi
+    case "$(printf '%s' "$hit" | grep -c . || true)" in
+      1) WANT["$hit"]=1; FIX_REHOMED=$((FIX_REHOMED+1)) ;;
+      0) FIX_UNRESOLVED+=("${fprint:-?} (subject matches no commit in $RANGE)") ;;
+      *) FIX_UNRESOLVED+=("${fprint:-?} (subject matches several commits)") ;;
+    esac
+  done < <(jq -r '.ledger[]? | select(.verdict == "fix")
+                 | [(.fix_commit // ""), (.fix_subject // ""), (.fingerprint // "?")] | @tsv' "$STATE")
+fi
+FIXES=()
+if [ "${#WANT[@]}" -gt 0 ]; then
+  while read -r c; do
+    [ -n "${WANT[$c]:-}" ] && FIXES+=("$c")
+  done < <(git rev-list --reverse "$RANGE")
+fi
+
+# ---- 5. RECONSTRUCTION -----------------------------------------------------
+# The frozen oracle replayed with the ledger's fix commits must equal the top of stack.
+# That is the whole promise: nothing entered the stack that the ledger cannot explain.
+rehomed_note=""
+[ "$FIX_REHOMED" -gt 0 ] && rehomed_note=" ($FIX_REHOMED re-resolved by fix_subject after a rebase)"
+if [ -z "$ORACLE_REF" ]; then
+  record RECONSTRUCTION SKIP "no usable frozen oracle to replay from"
+elif ! exists "$TOP"; then
+  record RECONSTRUCTION SKIP "top layer $TOP does not resolve"
+elif [ "${#FIX_UNRESOLVED[@]}" -gt 0 ]; then
+  record RECONSTRUCTION FAIL "ledger fix commit(s) not locatable in the stack: $(join "${FIX_UNRESOLVED[@]}")"
+elif [ "${#FIXES[@]}" -eq 0 ]; then
+  if git diff --quiet "$ORACLE_REF" "$TOP"; then
+    record RECONSTRUCTION PASS "ledger records no fix commits and $TOP still equals the oracle tree"
+  else
+    record RECONSTRUCTION FAIL "$TOP differs from the oracle but the ledger records no fix commits: $(git diff --name-only "$ORACLE_REF" "$TOP" | head -5 | paste -sd,)"
+  fi
+elif git rev-parse --verify -q "$SCRATCH_BRANCH" >/dev/null 2>&1; then
+  record RECONSTRUCTION SKIP "scratch branch $SCRATCH_BRANCH already exists; refusing to touch it"
+else
+  TMPROOT=$(mktemp -d)
+  SCRATCH_DIR="$TMPROOT/replay"
+  replay_err=""
+  if ! git worktree add --quiet -b "$SCRATCH_BRANCH" "$SCRATCH_DIR" "$ORACLE_REF" >/dev/null 2>&1; then
+    SCRATCH_DIR=""
+    replay_err="could not create a scratch worktree at the frozen oracle"
+  else
+    for c in "${FIXES[@]}"; do
+      # --allow-empty --keep-redundant-commits so a fix already present in the oracle
+      # records an empty commit instead of halting the replay; the tree is the verdict.
+      if ! git -C "$SCRATCH_DIR" -c user.name=stack-check -c user.email=stack-check@invalid \
+             cherry-pick --allow-empty --keep-redundant-commits "$c" >/dev/null 2>&1; then
+        replay_err="fix commit ${c:0:12} does not replay onto the oracle"
+        break
+      fi
+    done
+  fi
+  if [ -n "$replay_err" ]; then
+    record RECONSTRUCTION FAIL "$replay_err"
+  elif git diff --quiet "$SCRATCH_BRANCH" "$TOP"; then
+    record RECONSTRUCTION PASS "oracle + ${#FIXES[@]} ledger fix commit(s) reproduces $TOP exactly$rehomed_note"
+  else
+    record RECONSTRUCTION FAIL "oracle + ${#FIXES[@]} ledger fix commit(s) != $TOP; differs in: $(git diff --name-only "$SCRATCH_BRANCH" "$TOP" | head -5 | paste -sd,)"
+  fi
+fi
+
+# ---- 6. NET-DELETION -------------------------------------------------------
+# RECONSTRUCTION replays perfectly when a fix simply deletes the code a reviewer
+# complained about, so it cannot see that happen. This is its pairing: every line the
+# stack removes from the frozen baseline must have been removed by a ledgered fix.
+# Accounted lines are measured from the fix commits themselves, not declared in state.
+if [ -z "$ORACLE_REF" ] || ! exists "$TOP"; then
+  record NET-DELETION SKIP "needs both a usable oracle and a resolvable $TOP"
+else
+  del=0; binf=0; culprits=()
+  while read -r add rem path; do
+    [ -z "${path:-}" ] && continue
+    if [ "$rem" = "-" ]; then binf=$((binf+1)); continue; fi
+    if [ "$rem" -gt 0 ]; then del=$((del+rem)); culprits+=("$path(-$rem)"); fi
+  done <<< "$(git diff --numstat "$ORACLE_REF" "$TOP")"
+  acc=0
+  for c in "${FIXES[@]}"; do
+    if nstat=$(git diff --numstat "$c^" "$c" 2>/dev/null); then
+      acc=$((acc + $(printf '%s\n' "$nstat" | awk '$2 ~ /^[0-9]+$/ {s+=$2} END {print s+0}')))
+    fi
+  done
+  note=""
+  [ "$binf" -gt 0 ] && note=" ($binf binary file(s), deletions not countable)"
+  if [ "$del" -eq 0 ]; then
+    record NET-DELETION PASS "nothing deleted between the oracle and $TOP$note"
+  elif [ "$del" -le "$acc" ]; then
+    record NET-DELETION PASS "$del deleted line(s), $acc accounted for by ${#FIXES[@]} ledgered fix commit(s)$note"
+  else
+    record NET-DELETION FAIL "$del deleted line(s) but ledgered fixes account for only $acc: $(join "${culprits[@]:0:5}")$note"
+  fi
+fi
+
+# ---- 7. PR-BASE ------------------------------------------------------------
+# The stack on GitHub must still be shaped like the layer map in state.
+pr_count=0
+for p in "${L_PR[@]}"; do [ -n "$p" ] && pr_count=$((pr_count+1)); done
+if ! command -v gh >/dev/null 2>&1; then
+  record PR-BASE SKIP "gh is not on PATH"
+elif [ "$pr_count" -eq 0 ]; then
+  record PR-BASE SKIP "no layer PR is recorded in state yet"
+else
+  gh_err=""; drift=(); unopened=()
+  for i in "${!L_BRANCH[@]}"; do
+    pr="${L_PR[$i]}"
+    if [ -z "$pr" ]; then unopened+=("${L_NAME[$i]}"); continue; fi
+    if ! got=$(gh pr view "$pr" --json baseRefName --jq .baseRefName 2>&1); then
+      gh_err="gh pr view $pr failed: $(printf '%s' "$got" | head -1)"
+      break
+    fi
+    [ "$got" = "${L_BASE[$i]}" ] || drift+=("#$pr base is $got, state wants ${L_BASE[$i]}")
+  done
+  if [ -n "$gh_err" ]; then
+    record PR-BASE SKIP "$gh_err"
+  elif [ "${#drift[@]}" -gt 0 ]; then
+    record PR-BASE FAIL "$(join "${drift[@]}")"
+  elif [ "${#unopened[@]}" -gt 0 ]; then
+    record PR-BASE PASS "$pr_count PR base(s) match state; not yet opened: $(join "${unopened[@]}")"
+  else
+    record PR-BASE PASS "all $pr_count PR base(s) match the layer map"
+  fi
+fi
+
+# ---- 8. CLEAN-TREE ---------------------------------------------------------
+# Both review CLIs read the working tree, so an uncommitted change to a tracked file
+# silently corrupts a layer's findings. Untracked files are in neither tool's diff,
+# so they are reported and not failed on.
+dirty=$(git status --porcelain --untracked-files=no)
+untracked=$(git ls-files --others --exclude-standard | wc -l)
+if [ -n "$dirty" ]; then
+  record CLEAN-TREE FAIL "$(printf '%s\n' "$dirty" | wc -l) uncommitted tracked change(s): $(printf '%s\n' "$dirty" | head -5 | awk '{print $NF}' | paste -sd,)"
+else
+  record CLEAN-TREE PASS "no uncommitted tracked changes ($untracked untracked file(s) ignored)"
+fi
+
+# ---- report ----------------------------------------------------------------
+fails=0; skips=0; passes=0
+for r in "${R_RESULT[@]}"; do
+  case "$r" in FAIL) fails=$((fails+1)) ;; SKIP) skips=$((skips+1)) ;; *) passes=$((passes+1)) ;; esac
+done
+
+if [ "$JSON" -eq 1 ]; then
+  checks=$(for i in "${!R_NAME[@]}"; do
+    jq -nc --arg n "${R_NAME[$i]}" --arg r "${R_RESULT[$i]}" --arg d "${R_DETAIL[$i]}" \
+      '{check:$n, result:$r, detail:$d}'
+  done | jq -sc .)
+  jq -n --argjson checks "$checks" --arg state "$STATE" --arg top "$TOP" \
+        --argjson failed "$fails" --argjson skipped "$skips" --argjson passed "$passes" \
+        '{ok: ($failed == 0), passed:$passed, failed:$failed, skipped:$skipped,
+          state:$state, top_of_stack:$top, checks:$checks}'
+else
+  printf '%-15s %-6s %s\n' CHECK RESULT DETAIL
+  for i in "${!R_NAME[@]}"; do
+    printf '%-15s %-6s %s\n' "${R_NAME[$i]}" "${R_RESULT[$i]}" "${R_DETAIL[$i]}"
+  done
+  printf '\n'
+  if [ "$fails" -gt 0 ]; then
+    printf 'stack-check: FAIL - %d failed, %d skipped, %d passed. Repair before rebasing, reviewing or merging.\n' "$fails" "$skips" "$passes"
+  else
+    printf 'stack-check: PASS - %d passed, %d skipped. Stack is structurally sound.\n' "$passes" "$skips"
+  fi
+fi
+
+[ "$fails" -eq 0 ] || exit 1
+exit 0

@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# sarp-review-round — one atomic review round: every configured reviewer in parallel, wait for all,
+# one merged JSON on stdout and on disk.
+#
+#   sarp-review-round --layer <branch> --base <ref> --round <n> --out <dir> [--union]
+#                     [--reviewers claude] [--timeout 2400] [--repo-dir <path>]
+#
+# Exit 0 = every reviewer completed. 3 = a reviewer hit an exhausted window (round is void; the run
+# pauses). 4 = precondition. 5 = a reviewer errored (round is void). 6 = a reviewer failed
+# transiently — throttle, overload, dropped stream (round is void; sarp-launch-round retries it).
+#
+# RUN THIS THROUGH THE HARNESS'S BACKGROUND MECHANISM — in Claude Code, the Bash tool with
+# run_in_background:true — and wait for its completion notification. A round takes 9-15 minutes,
+# which exceeds the foreground tool cap; and a process detached with nohup/setsid/& is invisible to
+# the harness, so nothing wakes the session when it finishes. That exact combination stranded a run
+# for 13 hours. Inside this script, `&` + `wait` is fine: the script itself is the tracked process.
+#
+# While the lock file exists the worktree must not change. A review reads the tree it started on;
+# a fix committed mid-round silently corrupts every finding.
+set -euo pipefail
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+LAYER=""; BASE=""; ROUND=""; OUT=""; REVIEWERS="codex"; TIMEOUT=2400; REPO_DIR="."; STATE=""; COMMIT=""; STEER="on"; UNION=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --layer)     LAYER="${2-}"; shift 2 ;;
+    --base)      BASE="${2-}"; shift 2 ;;
+    --round)     ROUND="${2-}"; shift 2 ;;
+    --out)       OUT="${2-}"; shift 2 ;;
+    --reviewers) REVIEWERS="${2-}"; shift 2 ;;
+    --timeout)   TIMEOUT="${2-}"; shift 2 ;;
+    --repo-dir)  REPO_DIR="${2-}"; shift 2 ;;
+    --state)     STATE="${2-}"; shift 2 ;;      # enables the do-not-repeat rules from the ledger
+    --commit)    COMMIT="${2-}"; shift 2 ;;     # post-fix check: review one commit instead of base..HEAD
+    --steer)     STEER="${2-on}"; shift 2 ;;    # off = no Code Review Rules file for the Codex reviewer
+    --union)     UNION=1; shift ;;              # union-gate round: the do-not-repeat list is every layer's, not the top layer's
+    *) echo "sarp-review-round: unknown argument: $1" >&2; exit 4 ;;
+  esac
+done
+for v in LAYER BASE ROUND OUT; do [ -n "${!v}" ] || { echo "sarp-review-round: --$(echo $v | tr A-Z a-z) is required" >&2; exit 4; }; done
+command -v jq >/dev/null || { echo "sarp-review-round: jq is required" >&2; exit 4; }
+
+SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(git -C "$REPO_DIR" rev-parse --show-toplevel)" || { echo "not a git repo: $REPO_DIR" >&2; exit 4; }
+cd "$ROOT"
+mkdir -p "$OUT"
+START="$(date +%s)"
+
+# A refusal is a round result, not a stderr whisper: it lands as round-<n>.json with status "refused"
+# so the launcher's line, the driver's log and record-round all see it. Thirty refusals in one run
+# were visible only in per-round stderr; none counted, none were relaunched on purpose.
+refuse() { # refuse <exit-code> <reason> [<json-basename>]
+  local t h f="${3:-round-${ROUND}.json}"
+  t="$(git rev-parse 'HEAD^{tree}' 2>/dev/null || echo "")"; h="$(git rev-parse HEAD 2>/dev/null || echo "")"
+  echo "sarp-review-round: $2" >&2
+  jq -nc --arg layer "$LAYER" --arg base "$BASE" --argjson round "$(jq -nc --arg r "$ROUND" '$r | tonumber? // $r')" --arg tree "$t" --arg head "$h" --arg reason "$2" \
+        --argjson secs "$(( $(date +%s) - START ))" \
+    '{layer:$layer, base:$base, round:$round, tree:$tree, head:$head, seconds:$secs, status:"refused", reason:$reason,
+      all_completed:false, rate_limited:false, transient:false, reviewers:{}, findings:[]}' > "$OUT/$f"
+  jq -c '{layer, round, seconds, status, reason, all_completed, rate_limited, transient, findings:(.findings|length), file:"'"$OUT/$f"'"}' "$OUT/$f"
+  exit "$1"
+}
+
+# Preconditions — the ones that silently corrupt a round if skipped.
+[ "$(git branch --show-current)" = "$LAYER" ] || refuse 4 "checked out '$(git branch --show-current)', expected '$LAYER'"
+[ -z "$(git status --porcelain --untracked-files=no)" ] || refuse 4 "worktree is dirty; a review would read uncommitted changes"
+git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null || refuse 4 "base does not resolve: $BASE"
+[ "$(git rev-list --count "$BASE".."$LAYER")" -gt 0 ] || refuse 4 "$LAYER has no commits over $BASE; nothing to review"
+
+LOCK="$OUT/round.lock"
+if [ -e "$LOCK" ] && kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null; then
+  refuse 4 "another round is in flight (pid $(cat "$LOCK")); refusing to overlap" "refused-round-${ROUND}.json"   # never clobber the in-flight round's json
+fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK"' EXIT
+
+TREE="$(git rev-parse 'HEAD^{tree}')"; HEAD_SHA="$(git rev-parse HEAD)"
+IFS=',' read -r -a RS <<<"$REVIEWERS"
+declare -A PID
+for r in "${RS[@]}"; do
+  case "$r" in
+    claude)     W="$SARP_DIR/scripts/claude-review" ;;
+    codex)      W="$SARP_DIR/scripts/codex-review" ;;
+    coderabbit) W="$SARP_DIR/scripts/cr-review" ;;
+    *) echo "sarp-review-round: unknown reviewer '$r'" >&2; exit 4 ;;
+  esac
+  [ -x "$W" ] || { echo "sarp-review-round: wrapper missing: $W" >&2; exit 4; }
+  EXTRA=()
+  # The do-not-repeat list is not codex-only: without it every reviewer re-raises
+  # claims already adjudicated on this layer, and each one costs a verification
+  # pass to decline again.
+  if [ -n "$STATE" ] && { [ "$r" = codex ] || [ "$r" = claude ]; }; then
+    # A union round reviews the top layer's branch, so the branch lookup would hand it only the top layer's
+    # declines; a real run's union reviewer re-raised one refuted finding 24 times for exactly that reason.
+    if [ "$UNION" = 1 ]; then LN=""; else LN="$(jq -r --arg b "$LAYER" '.layers[] | select(.branch==$b) | .n' "$STATE" 2>/dev/null | head -1)"; fi
+    "$SARP_DIR/scripts/sarp-state" --state "$STATE" declined-titles ${LN:+--layer "$LN"} > "$OUT/declined.txt" 2>/dev/null || true
+    [ -s "$OUT/declined.txt" ] && EXTRA+=(--declined-file "$OUT/declined.txt")
+  fi
+  if [ "$r" = codex ]; then
+    EXTRA+=(--home "$OUT/codex-home"); [ "$STEER" = off ] && EXTRA+=(--no-steer)
+    if [ -n "$STATE" ] && [ "$(jq -r '.config.fix_priority // "P2"' "$STATE" 2>/dev/null)" = P3 ]; then EXTRA+=(--fix-floor P3); fi
+    [ -z "$COMMIT" ] || EXTRA+=(--commit "$COMMIT")
+  fi
+  if [ -n "$COMMIT" ] && [ "$r" = codex ]; then
+    "$W" "${EXTRA[@]}" --timeout "$TIMEOUT" >"$OUT/r${ROUND}-${r}.json" 2>"$OUT/r${ROUND}-${r}.err" &
+  else
+    "$W" --base "$BASE" "${EXTRA[@]}" --timeout "$TIMEOUT" >"$OUT/r${ROUND}-${r}.json" 2>"$OUT/r${ROUND}-${r}.err" &
+  fi
+  PID[$r]=$!
+done
+
+RC=0
+for r in "${RS[@]}"; do wait "${PID[$r]}" || true; done   # exit codes are read from .status below, never from $?
+
+# The tree must be what we started on, or every finding is suspect.
+REASON=""
+[ "$(git rev-parse 'HEAD^{tree}')" = "$TREE" ] || { REASON="tree changed during the round"; echo "sarp-review-round: $REASON; findings discarded" >&2; RC=5; }
+
+MERGE="$(mktemp)"; trap 'rm -f "$LOCK" "$MERGE"' EXIT
+for r in "${RS[@]}"; do
+  f="$OUT/r${ROUND}-${r}.json"
+  if jq -e . "$f" >/dev/null 2>&1; then jq -c --arg t "$r" '. + {tool:$t}' "$f"
+  else jq -nc --arg t "$r" --arg e "$(head -c 300 "$OUT/r${ROUND}-${r}.err" 2>/dev/null)" '{tool:$t,status:"error",finding_count:0,findings:[],error:("no parseable output: "+$e)}'; fi
+done > "$MERGE"
+
+jq -s --arg layer "$LAYER" --arg base "$BASE" --argjson round "$(jq -nc --arg r "$ROUND" '$r | tonumber? // $r')" --arg tree "$TREE" --arg head "$HEAD_SHA" \
+      --argjson secs "$(( $(date +%s) - START ))" --argjson tree_ok "$([ "$RC" -eq 0 ] && echo true || echo false)" --arg reason "$REASON" '
+  map(.tool as $t | . + {findings: (.findings // [] | map(. + {tool:$t}))}) as $rs
+  | { layer:$layer, base:$base, round:$round, tree:$tree, head:$head, seconds:$secs, tree_unchanged:$tree_ok,
+      status:(if $tree_ok then "completed" else "refused" end), reason:(if $tree_ok then null else $reason end),
+      reviewers: ($rs | map({key:.tool, value:{status:(.status//"error"), finding_count:(.finding_count//0),
+                                                 degraded:(.degraded//false), reset:(.reset//null), error:(.error//null)}}) | from_entries),
+      all_completed: ($tree_ok and ($rs | all(.status=="completed"))),
+      rate_limited:  ($rs | any(.status=="rate_limited")),
+      transient:     ($rs | any(.status=="transient")),
+      findings: ($rs | map(.findings) | add // []) }' "$MERGE" > "$OUT/round-${ROUND}.json"
+# One compact line on stdout; the full JSON is on disk. A 24-layer run pulled 895 tool results and
+# 1.15 million characters into the orchestrator's context and compacted three times. Reading the
+# whole round here is how that happens.
+jq -c '{layer, round, seconds, status, reason, all_completed, rate_limited, transient, findings:(.findings|length), file:"'"$OUT/round-${ROUND}.json"'"}' "$OUT/round-${ROUND}.json"
+
+if   jq -e '.rate_limited' "$OUT/round-${ROUND}.json" >/dev/null; then exit 3
+elif jq -e '.all_completed' "$OUT/round-${ROUND}.json" >/dev/null; then exit 0
+elif jq -e '.transient' "$OUT/round-${ROUND}.json" >/dev/null; then exit 6
+else exit 5; fi

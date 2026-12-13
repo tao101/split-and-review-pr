@@ -1,0 +1,593 @@
+#!/usr/bin/env bash
+# sarp-state — the only writer of state.json, and the only thing that decides whether a layer is done.
+#
+#   sarp-state --state <file> init                       < config.json
+#   sarp-state --state <file> add-findings --layer N|union --round R --from-round <round.json>   (union = the union gate; its record is .union)
+#         -> prints the entries with ids. A finding already in the ledger (same file+symbol+title, or a
+#            near-verbatim retitle of an entry on the same file: stemmed title containment >= 0.7, 0.85 when symbols differ) is returned as
+#            {"repeat":true,"duplicate_of":ID,...} with its recurrence bumped and is NOT re-added.
+#            A repeat of an already FIXED entry raised on a later tree is reopened (verdict pending).
+#            New entries carry similar:[{id,verdict,c}] — prior same-file entries at >= 0.35 — for the verifier.
+#   sarp-state --state <file> set-verdict --id ID --verdict V --evidence TEXT
+#              [--decided-by user|policy|verifier] [--agent-run ID] [--duplicate-of ID]
+#              [--fix-commit SHA --fix-subject S] [--fixer-out <file>] [--rewrite]
+#         verdicts: fix fix-later decline-scope decline-priority decline-copy decline-duplicate
+#                   decline-invalid decline-nitpick decline-loop routed blocked needs-human pending
+#         fix-later = confirmed P2 (and P3 when config.fix_priority is P3, `fix:p3`) waiting
+#         for the post-convergence batch; when its fix lands it is recorded as `fix --fix-commit` like any
+#         other (stack-check replays every `fix`). decline-loop = the finding would undo an earlier fix (A->B->A).
+#         refusals (exit 4): decline-priority on an entry at or above config.fix_priority (P0-P2 by default,
+#                   P0-P3 with fix_priority P3); decline-duplicate without --duplicate-of;
+#                   fix / fix-later / decline-invalid / decline-loop / needs-human without --agent-run (unless
+#                   --decided-by user, or the entry is a gate failure); --fixer-out block missing
+#                   id/status/touched_preexisting, or whose check: runs a whole test suite.
+#   sarp-state --state <file> record-round --layer N|union [--repo-dir <dir>] < round.json   (cap: config.rounds per layer, config.union_rounds for union)
+#         -> refuses: pending findings, duplicate (layer,round), missing round/tree/head/seconds/
+#            all_completed/findings, round above config.rounds (layer becomes capped).
+#            Computes patch_id, clean, streak; moves the layer to reviewing / converged-pending /
+#            confirming / gating / converged / capped; appends one line to progress.log; prints it.
+#   sarp-state --state <file> gate-result --layer N --repo-dir <worktree> < run-checks.json
+#         -> passed: converged (tree unchanged since the last round) or confirming (a gate fix landed).
+#            failed: one ledger entry per failure (tool "gate", verdict fix), gate_cycles+1; >3 = needs-human.
+#   sarp-state --state <file> fixplan --layer N     -> what to fix now, grouped by file, rewrite flags
+#   sarp-state --state <file> pending --layer N     -> entries still "pending"
+#   sarp-state --state <file> deferred              -> every open needs-human (the pre-union checkpoint batch)
+#   sarp-state --state <file> declined-titles [--layer N]  -> do-not-repeat lines for the reviewers (earlier runs' dismissals included)
+#   sarp-state --state <file> import-dismissed      -> seeds the ledger with what earlier runs on this branch dismissed
+#         (ai-reviews/<branch>/*.md, read by sarp-dismissed) as D-NNN entries, layer "prior": a re-raise merges into
+#         them and never reaches a verifier. Idempotent. set-plan runs it; add-findings runs it if nothing has yet.
+#         record-round and finish save this run's own dismissals to the same folder (sarp-dismissed export).
+#   sarp-state --state <file> summary               -> one line per layer; the only status the orchestrator reads
+#   sarp-state --state <file> resume                -> phase, next action, driver, open items (after a compaction)
+#   sarp-state --state <file> finish                -> completion stamp, rounds/ deleted, locks and stale dirs removed
+#   sarp-state --state <file> set-plan              < plan.json ({layers,config?})
+#   sarp-state --state <file> set-config --key K --value V     (allow-listed keys only; V parsed as JSON when valid)
+#   sarp-state --state <file> note TEXT             -> appends to .notes (free-form annotations live here, not in config)
+#   sarp-state --state <file> annotate --id ID --key ancestry|note --value V   -> one allow-listed field on one entry
+#   sarp-state --state <file> rehome-layer --from N --to N
+#   sarp-state --state <file> rename-fingerprint --fingerprint FP --id ID
+#   sarp-state --state <file> set-layer --layer N [--status S --pr N --pr-url U --head-sha S]
+#   sarp-state --state <file> get 'JQ-EXPR'
+#
+# Every write is tmp+mv in the same directory, so a crash never leaves a half-written state.
+set -euo pipefail
+command -v jq >/dev/null || { echo "sarp-state: jq is required" >&2; exit 5; }
+
+usage() { sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; }
+[ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { usage; exit 0; }
+
+STATE=""; CMD=""
+[ "${1-}" = "--state" ] && { STATE="$2"; shift 2; }
+[ -n "$STATE" ] || { echo "sarp-state: --state <file> is required first (--help for usage)" >&2; exit 4; }
+CMD="${1-}"; shift || true
+[ "$CMD" = "--help" ] && { usage; exit 0; }
+
+LAYER=""; ROUND=""; ID=""; VERDICT=""; EVIDENCE=""; FIXC=""; FIXS=""; STATUS=""; PR=""; PRURL=""; HEADSHA=""; FROM=""; TO=""
+FINGERPRINT=""; EXPR=""; DECIDED=""; AGENT_RUN=""; DUP_OF=""; FIXER_OUT=""; REWRITE=0; FROM_ROUND=""; REPO_DIR=""; KEY=""; VALUE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --layer) LAYER="$2"; shift 2 ;;      --round) ROUND="$2"; shift 2 ;;
+    --id) ID="$2"; shift 2 ;;            --verdict) VERDICT="$2"; shift 2 ;;
+    --evidence) EVIDENCE="$2"; shift 2 ;; --fix-commit) FIXC="$2"; shift 2 ;;
+    --fix-subject) FIXS="$2"; shift 2 ;; --status) STATUS="$2"; shift 2 ;;
+    --pr) PR="$2"; shift 2 ;;            --pr-url) PRURL="$2"; shift 2 ;;
+    --head-sha) HEADSHA="$2"; shift 2 ;;
+    --decided-by) DECIDED="$2"; shift 2 ;;
+    --agent-run) AGENT_RUN="$2"; shift 2 ;;
+    --duplicate-of) DUP_OF="$2"; shift 2 ;;
+    --fixer-out) FIXER_OUT="$2"; shift 2 ;;
+    --rewrite) REWRITE=1; shift ;;
+    --from-round) FROM_ROUND="$2"; shift 2 ;;
+    --repo-dir) REPO_DIR="$2"; shift 2 ;;
+    --key) KEY="$2"; shift 2 ;;          --value) VALUE="$2"; shift 2 ;;
+    --from) FROM="$2"; shift 2 ;;        --to) TO="$2"; shift 2 ;;
+    --fingerprint) FINGERPRINT="$2"; shift 2 ;;
+    *) [ -z "$EXPR" ] && EXPR="$1" || { echo "sarp-state: unexpected argument: $1" >&2; exit 4; }; shift ;;
+  esac
+done
+
+# Layer ids are numbers. The union gate is the id `union`: its record is `.union`, not a `.layers` entry, so the
+# driver never mistakes it for a layer to launch. $LJ is the JSON form every jq call takes (a number, or "union").
+if [ -n "$LAYER" ] && [ "$LAYER" != union ] && ! [[ "$LAYER" =~ ^[0-9]+$ ]]; then echo "sarp-state: --layer must be a layer number or 'union'" >&2; exit 4; fi
+LJ="$LAYER"; [ "$LAYER" = union ] && LJ='"union"'
+RUN_DIR="$(cd "$(dirname "$STATE")" 2>/dev/null && pwd || dirname "$STATE")"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+write() {
+  local tmp backup
+  tmp="$(mktemp -p "$(dirname "$STATE")")"
+  cat > "$tmp"
+  [ -s "$tmp" ] && jq -e 'type == "object"' "$tmp" >/dev/null || {
+    rm -f "$tmp"
+    echo "sarp-state: refusing to replace state with empty or invalid JSON" >&2
+    return 1
+  }
+  if [ -s "$STATE" ]; then
+    backup="${STATE}.bak"
+    cp -f "$STATE" "$backup"
+  fi
+  mv -f "$tmp" "$STATE"
+}
+need()  { [ -s "$STATE" ] && jq -e 'type == "object"' "$STATE" >/dev/null || { echo "sarp-state: no valid state at $STATE (run init)" >&2; exit 4; }; }
+die()   { echo "sarp-state: $*" >&2; exit 4; }
+# Exact fingerprint = file | symbol | normalised title (case, punctuation and whitespace squeezed, 80 chars).
+fp()    { local t; t="$(printf '%s' "$3" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' ' ' | sed -e 's/^ *//' -e 's/ *$//' | cut -c1-80)"
+          printf '%s|%s|%s' "$1" "$2" "$t" | sha1sum | cut -c1-16; }
+# Similarity: token set of title + first 200 chars of body, lowercase alnum words of 3+ chars minus stopwords.
+JQ_TOKENS='def stem: if length > 5 and endswith("ing") then .[:-3] elif length > 4 and endswith("ed") then .[:-2]
+             elif length > 4 and endswith("es") then .[:-2] elif length > 3 and endswith("s") then .[:-1] else . end;
+           def toks($n): (((.title // .summary // "") + " " + ((.body // .message_raw // "")[:$n])) | ascii_downcase
+             | [scan("[a-z0-9]+")] | map(select(length>=3))
+             | map(select(. as $t | ["the","and","for","that","this","with","when","before","after","not","are","from","into","its","was","has","have","been","can","will","should","would","does","did","than","then","also","only","each","onto","while","where","which","what","there","their","they","them","your","you","but","any","all","some","one","two","use","used","using","via","per","see","get","set","may","might","must","need","needs","never","still","just","more","less","same","new","old","out","off","over","under","upon","about","again","instead","without","returns","return","yields","value","values","code","line","lines","function","call","calls","case","cases"] | index($t) | not))
+             | map(stem) | unique);
+           def contain($a; $b): if (($a|length)==0 or ($b|length)==0) then 0
+             else (([$a[] | select(. as $x | $b | index($x))] | length) / ([($a|length), ($b|length)] | min)) end;'
+# Two scores, two uses. A mechanical merge (no verifier) needs the TITLES to be near-verbatim: containment
+# (shared stemmed tokens over the shorter title) >= 0.7. Body text was tried and rejected: within one file
+# every finding shares the same vocabulary, and body containment at 0.6 merged unrelated findings on a real
+# 624-entry ledger. Body+title containment >= 0.35 only nominates `similar` prior entries for the verifier,
+# which returns duplicate_of when it agrees (the verifiers named 145 restatements themselves in that ledger).
+SIM_MIN="${SARP_DUP_CONTAIN:-0.7}"; SIM_NEAR="${SARP_DUP_NEAR:-0.35}"
+# upd(f) applies f to the layer record $l names: a .layers entry, or .union for the union gate.
+JQ_UPD='def upd(f): if $l=="union" then .union = ((.union // {}) | f) else .layers |= map(if .n==$l then f else . end) end;'
+JQ_REC='def rec: if $l=="union" then (.union // {}) else (.layers[] | select(.n==$l)) end;'
+LAYER_STATUS() { jq -r --argjson l "$1" "$JQ_REC"'rec | .status // "active"' "$STATE"; }
+layer_field() { jq -r --argjson l "$1" --arg f "$2" "$JQ_REC"'rec | .[$f] // empty' "$STATE"; }
+set_layer_fields() { # set_layer_fields <json id> '<jq object expr>'
+  jq --argjson l "$1" "$JQ_UPD""upd(. + ($2))" "$STATE" | write
+}
+# The union record is created on first use: base = the trunk commit the stack was built on, branch = the top layer.
+ensure_union() { jq -e '.union' "$STATE" >/dev/null 2>&1 && return 0
+  jq '.union = {status:"active", base:(.config.stack_root_sha // .config.trunk), branch:((.layers | last | .branch) // null), created:(now|todate)}' "$STATE" | write; }
+progress() { echo "$(date -u +%FT%TZ) $*" >> "$RUN_DIR/progress.log"; }
+# The lowest priority this run fixes: P2 (the default: P3 is ignored), P3 for a run launched with `fix:p3`.
+fix_floor() { jq -r '.config.fix_priority // "P2"' "$STATE"; }
+# Post-convergence fix-later batches a layer may take: 0 = no limit. A layer batches until a confirmation
+# round confirms nothing new; the round cap is what ends a layer whose reviewers never stop. (A P2 run used
+# to stop after two batches and report the rest as open; the loop now runs until no valid finding is left.)
+batch_limit() { echo 0; }
+# Layer size keys derived from loc_target: the goal band tops out at 1.25x (300-500 around the default 400)
+# and nothing goes past 3x (1,200) unless its size_reason says it is indivisible. stack-check reads them; a
+# state without them was planned under the old 2x band and keeps it.
+JQ_SIZE='def sizekeys($t): {loc_band_top: (($t * 5 / 4) | floor), loc_max: ($t * 3)};'
+# Findings dismissed by earlier runs on this branch (ai-reviews/<branch>/*.md, read by sarp-dismissed) enter
+# the ledger once as D-NNN entries with layer "prior". add-findings then merges a re-raise into them like any
+# repeat, so it never reaches a verifier, and declined-titles hands them to the reviewer. Best-effort: a
+# missing folder or a state that cannot name the checkout and branch yet imports nothing and fails nobody.
+import_dismissed() {
+  local raw new n base e file sym title FP dir
+  if jq -e '(.config.dismissed | tostring | ascii_downcase) | IN("false","off")' "$STATE" >/dev/null 2>&1; then
+    jq '.config.dismissed_loaded = {at:(now|todate), imported:0, skipped:"dismissed:off"}' "$STATE" | write
+    echo '{"imported":0,"skipped":"dismissed:off"}'; return 0
+  fi
+  raw="$("$SELF_DIR/sarp-dismissed" read --state "$STATE" 2>/dev/null)" || { echo '{"imported":0,"skipped":"the state names no checkout and branch yet"}'; return 0; }
+  jq -e 'type=="array"' <<<"$raw" >/dev/null 2>&1 || raw='[]'
+  dir="$("$SELF_DIR/sarp-dismissed" dir --state "$STATE" 2>/dev/null || true)"
+  new='[]'; n=0; base="$(jq '[.ledger[] | select(.layer=="prior")] | length' "$STATE")"
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    file="$(jq -r '.file // ""' <<<"$e")"; sym="$(jq -r '.symbol // ""' <<<"$e")"; title="$(jq -r '.title // ""' <<<"$e")"
+    [ -n "$title" ] || continue
+    FP="$(fp "$file" "$sym" "$title")"
+    jq -e --arg fp "$FP" '[.ledger[] | select(.fingerprint==$fp)] | length > 0' "$STATE" >/dev/null 2>&1 && continue
+    jq -e --arg fp "$FP" '[.[] | select(.fingerprint==$fp)] | length > 0' <<<"$new" >/dev/null 2>&1 && continue
+    n=$((n+1))
+    new="$(jq -c --argjson e "$e" --arg id "D-$(printf '%03d' $((base+n)))" --arg fp "$FP" '. + [{
+        id:$id, fingerprint:$fp, layer:"prior", file:($e.file // ""), symbol:($e.symbol // ""), title:$e.title, body:($e.body // ""),
+        tool:($e.tool // null), priority:($e.priority // null),
+        verdict:(($e.verdict // "") as $v | if ($v | IN("decline-invalid","decline-nitpick","decline-scope","decline-loop","decline-duplicate")) then $v else "decline-invalid" end),
+        decided_by:"prior-run",
+        evidence:("dismissed by an earlier run on this branch (" + ($e.run // "?") + ", " + (($e.dismissed_at // "?") | .[0:10]) + "): " + ($e.evidence // "")),
+        prior:{run:($e.run // null), dismissed_at:($e.dismissed_at // null), context:($e.context // null), kind:($e.kind // null)},
+        first_seen_round:0, last_seen_round:0, recurrence:0}]' <<<"$new")"
+  done < <(jq -c '.[]' <<<"$raw")
+  jq --argjson new "$new" --arg dir "$dir" '.ledger += $new | .config.dismissed_loaded = {at:(now|todate), imported:($new|length), dir:$dir}' "$STATE" | write
+  jq -nc --argjson n "$(jq 'length' <<<"$new")" --arg dir "$dir" '{imported:$n, dir:$dir}'
+}
+# This run's dismissals -> ai-reviews/<branch>/<context>.md, for the next run. Best-effort, never fails the caller.
+save_dismissed() {
+  local out added
+  out="$("$SELF_DIR/sarp-dismissed" export --state "$STATE" 2>>"$RUN_DIR/dismissed.log")" || return 0
+  added="$(jq -r '.added // 0' <<<"$out" 2>/dev/null || echo 0)"
+  if [[ "$added" =~ ^[0-9]+$ ]] && [ "$added" -gt 0 ]; then progress "dismissed: $added saved to $(jq -r '.dir // "?"' <<<"$out") for the next run on this branch"; fi
+  return 0
+}
+
+case "$CMD" in
+  init)
+    [ -s "$STATE" ] && die "$STATE exists; refusing to overwrite"
+    # fix_priority: the lowest priority the run verifies and fixes. New runs stop at P2 (P3 is ignored)
+    # unless the config says P3 (`fix:p3`); a state created before this key existed has none and reads as P2.
+    # loc_band_top / loc_max: the layer size band, derived from loc_target unless the config carries them.
+    jq "$JQ_SIZE"'(((.loc_target // 400) | tonumber?) // 400) as $t
+        | {config: ({fix_priority: "P2"} + sizekeys($t) + .), layers: [], ledger: [], rounds: [], notes: [], created: (now|todate)}' | write ;;
+
+  add-findings)
+    need; [ -n "$LAYER" ] && [ -n "$ROUND" ] || die "--layer and --round required"
+    [ "$LAYER" = union ] && ensure_union
+    [ -n "$FROM_ROUND" ] && jq -e . "$FROM_ROUND" >/dev/null 2>&1 || die "--from-round <round.json> required (findings never arrive on stdin: sarp-ingest is the gate)"
+    # earlier runs' dismissals must be in the ledger before the first finding is matched (set-plan normally did this)
+    jq -e '.config.dismissed_loaded' "$STATE" >/dev/null 2>&1 || import_dismissed >/dev/null 2>&1 || true
+    IN="$(mktemp)"; OUTPUT="$(mktemp)"; trap 'rm -f "$IN" "$OUTPUT"' EXIT
+    # Priority is normalised here, once, for every reviewer, so no later gate sees an unlabelled finding it
+    # could have labelled: codex labels P0-P3 itself; coderabbit and claude carry a severity word.
+    jq -c '.findings[]? | . + {priority: (
+        if .tool=="codex" then (.priority // "P2")
+        elif (.priority // "") | test("^P[0-3]$") then .priority
+        else ({critical:"P0", blocker:"P0", high:"P1", major:"P1", important:"P1", medium:"P2", minor:"P2", moderate:"P2",
+               low:"P3", trivial:"P3", nit:"P3", nitpick:"P3", info:"P3", style:"P3"}[((.severity // "") | ascii_downcase)] // null) end)}' "$FROM_ROUND" > "$IN"
+    while IFS= read -r f; do
+      file="$(jq -r '.file // ""' <<<"$f")"; sym="$(jq -r '.symbol // ""' <<<"$f")"; title="$(jq -r '.title // .summary // ""' <<<"$f")"
+      FP="$(fp "$file" "$sym" "$title")"
+      scored="$(jq -c --arg fp "$FP" --argjson f "$f" --argjson l "$LJ" --argjson min "$SIM_MIN" --argjson near "$SIM_NEAR" "$JQ_TOKENS"'
+        (.ledger | map(select(.fingerprint==$fp)) | .[0]) as $exact
+        | ($f | toks(0)) as $tt | ($f | toks(400)) as $tb
+        | [ .ledger[] | select(($l=="union" or .layer==$l or .layer=="prior") and (.file // "")==($f.file // "") and (.file // "") != "")
+            | . as $e | {e:$e, ct: contain($tt; ($e|toks(0))), cb: contain($tb; ($e|toks(400))),
+                samesym: ((($e.symbol // "")=="" ) or (($f.symbol // "")=="") or (($e.symbol // "")==($f.symbol // "")))} ] as $cands
+        | {match: (if $exact then $exact else ([$cands[] | select(.ct >= 0.85 or (.samesym and .ct >= $min))] | sort_by(-.ct) | .[0].e // null) end),
+           similar: ([$cands[] | select(.cb >= $near or .ct >= 0.5)] | sort_by(-.cb) | .[:3] | map({id:.e.id, verdict:.e.verdict, c:(.cb*100|floor/100)}))}' "$STATE")"
+      match="$(jq -c '.match' <<<"$scored")"; similar="$(jq -c '.similar' <<<"$scored")"
+      if [ "$match" != "null" ] && [ -n "$match" ]; then
+        mid="$(jq -r .id <<<"$match")"; mv="$(jq -r .verdict <<<"$match")"; mlast="$(jq -r '.last_seen_round // 0' <<<"$match")"
+        mfix="$(jq -r '.fix_commit // ""' <<<"$match")"
+        if [ "$mv" = "fix" ] && [ -n "$mfix" ] && [ "$mlast" -lt "$ROUND" ]; then
+          # The fix did not hold, or the reviewer disagrees that it did: reopen for a verifier instead of
+          # silently swallowing the re-raise as "already adjudicated".
+          jq --arg id "$mid" --argjson r "$ROUND" '.ledger |= map(if .id==$id then .recurrence += 1 | .last_seen_round=$r | .verdict="pending"
+                 | .reopened=(.reopened // 0)+1 | .evidence=("re-raised after fix " + (.fix_commit // "") + " (was: " + (.evidence // "") + ")") else . end)' "$STATE" | write
+          jq -c --arg id "$mid" '.ledger[] | select(.id==$id) | . + {repeat:false, reopened:true}' "$STATE" >> "$OUTPUT"
+        else
+          jq --arg id "$mid" --argjson r "$ROUND" '.ledger |= map(if .id==$id then .recurrence += 1 | .last_seen_round=$r else . end)' "$STATE" | write
+          jq -c --arg id "$mid" '. + {repeat:true, duplicate_of:$id}' <<<"$match" >> "$OUTPUT"
+        fi
+      else
+        seq="$(jq --argjson l "$LJ" '[.ledger[] | select(.layer==$l)] | length + 1' "$STATE")"
+        PFX="L${LAYER}"; [ "$LAYER" = union ] && PFX="U"
+        NEWID="${PFX}-$(printf '%03d' "$seq")"
+        entry="$(jq -c --arg id "$NEWID" --arg fp "$FP" --argjson l "$LJ" --argjson r "$ROUND" \
+                 '. + {id:$id, fingerprint:$fp, layer:$l, first_seen_round:$r, last_seen_round:$r, recurrence:1, verdict:"pending", evidence:null}' <<<"$f")"
+        jq --argjson e "$entry" '.ledger += [$e]' "$STATE" | write
+        jq -c --argjson sim "$similar" '. + {repeat:false, similar:$sim}' <<<"$entry" >> "$OUTPUT"
+      fi
+    done < "$IN"
+    jq -s . "$OUTPUT" ;;
+
+  set-verdict)
+    need; [ -n "$ID" ] && [ -n "$VERDICT" ] || die "--id and --verdict required"
+    case "$VERDICT" in pending|fix|fix-later|decline-nitpick|decline-scope|decline-invalid|decline-loop|decline-priority|decline-copy|decline-duplicate|routed|blocked|needs-human) : ;;
+      *) die "bad verdict '$VERDICT'" ;; esac
+    E="$(jq -c --arg id "$ID" '.ledger[] | select(.id==$id)' "$STATE")"; [ -n "$E" ] || die "no entry $ID"
+    L="$(jq -r .layer <<<"$E")"; LJE="$(jq -c .layer <<<"$E")"; EPRI="$(jq -r '.priority // "none"' <<<"$E")"; EFILE="$(jq -r '.file // ""' <<<"$E")"; ETOOL="$(jq -r '.tool // ""' <<<"$E")"
+    case "$DECIDED" in ""|user|policy|verifier) : ;; *) die "--decided-by must be user, policy or verifier" ;; esac
+    # Rules that a run got wrong when they were prose:
+    if [ "$VERDICT" = decline-priority ] && [ "$DECIDED" != user ]; then
+      case "$EPRI" in P0|P1|P2) die "$ID is $EPRI: P0-P2 are verified and fixed, never declined for priority (a run declined 22 real P1/P2 this way)" ;; esac
+      if [ "$EPRI" = P3 ] && [ "$(fix_floor)" = P3 ]; then die "$ID is P3 and this run fixes P3 (config.fix_priority P3): verify it and record fix-later, never decline it for priority"; fi
+    fi
+    if [ "$VERDICT" = decline-duplicate ]; then
+      [ -n "$DUP_OF" ] || die "decline-duplicate needs --duplicate-of <id>"
+      jq -e --arg d "$DUP_OF" '.ledger[] | select(.id==$d)' "$STATE" >/dev/null || die "--duplicate-of $DUP_OF is not a ledger entry"
+    fi
+    case "$VERDICT" in fix|fix-later|decline-invalid|decline-loop|needs-human)
+      if [ "$DECIDED" != user ] && [ "$ETOOL" != gate ] && [ -z "$FIXER_OUT" ]; then
+        [ -n "$AGENT_RUN" ] || die "$VERDICT on $ID needs --agent-run <id> from sarp-agent (or --decided-by user): a verdict is never the orchestrator's own reading"
+        [ -s "$RUN_DIR/agents/$AGENT_RUN.out" ] || die "no agent run $AGENT_RUN under $RUN_DIR/agents (sarp-agent --state writes it)"
+        [ -n "$DECIDED" ] || DECIDED=verifier
+      fi ;;
+    esac
+    TOUCHED="no"; LEFT=""
+    [ -n "$FIXER_OUT" ] && [ -z "$DECIDED" ] && [ -n "$AGENT_RUN" ] && DECIDED=verifier
+    if [ -n "$FIXER_OUT" ]; then
+      [ -s "$FIXER_OUT" ] || die "--fixer-out $FIXER_OUT is empty"
+      fid="$(grep -m1 -E '^id:' "$FIXER_OUT" | sed 's/^id:[[:space:]]*//' || true)"
+      fst="$(grep -m1 -E '^status:' "$FIXER_OUT" | sed 's/^status:[[:space:]]*//' || true)"
+      TOUCHED="$(grep -m1 -E '^touched_preexisting:' "$FIXER_OUT" | sed 's/^touched_preexisting:[[:space:]]*//' | tr 'A-Z' 'a-z' || true)"
+      LEFT="$(grep -m1 -E '^left_alone:' "$FIXER_OUT" | sed 's/^left_alone:[[:space:]]*//' || true)"
+      chk="$(grep -m1 -E '^check:' "$FIXER_OUT" | sed 's/^check:[[:space:]]*//' || true)"
+      [ "$fid" = "$ID" ] || die "fixer block is for '$fid', not $ID"
+      case "$fst" in fixed|blocked) : ;; *) die "fixer block status must be fixed or blocked (got '$fst')" ;; esac
+      case "$TOUCHED" in yes|no) : ;; *) die "fixer block lacks touched_preexisting: yes|no" ;; esac
+      if printf '%s' "$chk" | grep -qiE '(^|[[:space:]/])(jest|vitest|pytest|cargo test|go test|npm test|pnpm test|yarn test|bun test)([[:space:]]|$)' \
+         && ! printf '%s' "$chk" | grep -qE '[A-Za-z0-9_./-]+/[A-Za-z0-9_.-]+\.[a-z]+|--findRelatedTests| related |-k '; then
+        die "fixer ran a whole test suite ('$chk'): suites run once at the gate, never per fix"
+      fi
+      if [ "$TOUCHED" = yes ]; then VERDICT=blocked; EVIDENCE="fixer touched pre-existing code; ${EVIDENCE:-$LEFT}"; fi
+      [ "$fst" = blocked ] && VERDICT=blocked
+    fi
+    if [ "$VERDICT" = fix ] && [ -n "$FIXC" ]; then
+      # fix-on-fix accounting: the third fix on one file is the last per-finding fix it gets
+      RW="$(jq -r --argjson l "$LJE" --arg f "$EFILE" "$JQ_REC"'rec | (.rewritten_files // []) | index($f) != null' "$STATE")"
+      if [ "$RW" = true ] && [ "$REWRITE" -eq 0 ]; then
+        jq --argjson l "$LJE" --arg f "$EFILE" --arg id "$ID" "$JQ_UPD"'upd(. + {status:"needs-human", needs_human_reason:("a confirmed finding on " + $f + " after its whole-file rewrite (" + $id + ")")})' "$STATE" | write
+        progress "L$L $ID fix after rewrite of $EFILE -> layer needs-human"
+      fi
+      jq --argjson l "$LJE" --arg f "$EFILE" --argjson rw "$REWRITE" "$JQ_UPD"'
+        upd(. + {fix_counts: ((.fix_counts // {}) + {($f): (((.fix_counts // {})[$f] // 0) + 1)})}
+              + (if $rw==1 then {rewritten_files: (((.rewritten_files // []) + [$f]) | unique)} else {} end))' "$STATE" | write
+    fi
+    jq --arg id "$ID" --arg v "$VERDICT" --arg e "$EVIDENCE" --arg fc "$FIXC" --arg fs "$FIXS" --arg db "$DECIDED" --arg ar "$AGENT_RUN" --arg d "$DUP_OF" --arg t "$TOUCHED" --arg la "$LEFT" '
+      .ledger |= map(if .id==$id then
+        (. + {verdict:$v, evidence:$e}
+         | (if $db != "" then . + {decided_by:$db} else . end)
+         | (if $ar != "" then . + {agent_run:$ar} else . end)
+         | (if $d != "" then . + {duplicate_of:$d} else . end)
+         | (if $la != "" then . + {left_alone:$la, touched_preexisting:$t} else . end)
+         | if $fc != "" then . + {fix_commit:$fc, fix_subject:$fs}
+           elif ($v != "fix" and $v != "fix-later") then del(.fix_commit,.fix_subject)
+           else . end)
+        else . end)' "$STATE" | write
+    jq -c --arg id "$ID" '.ledger[] | select(.id==$id) | {id,verdict,priority,fix_commit,decided_by,agent_run,duplicate_of}' "$STATE" ;;
+
+  declined-titles)
+    # A layer's list also carries what earlier runs dismissed on that layer's files (every prior entry when the
+    # layer record has no file list, and for the union gate).
+    need; jq -r --argjson l "${LJ:-0}" '([.layers[]? | select(.n==$l) | .files[]?]) as $lf
+      | .ledger[] | select(.verdict != "pending" and ($l==0 or $l=="union" or .layer==$l
+          or (.layer=="prior" and (($lf|length)==0 or ((.file // "") as $f | any($lf[]; . == $f))))))
+      | "\(.title // .summary // "") (\(.file // "")\(if (.symbol // "") != "" then " " + .symbol else "" end))"' "$STATE" | sort -u ;;
+
+  deferred)
+    need; jq -c '[.ledger[] | select(.verdict=="needs-human") | {id,layer,file,symbol,title,evidence}]' "$STATE" ;;
+
+  pending)
+    need; jq -c --argjson l "${LJ:-0}" '[.ledger[] | select(.verdict=="pending" and ($l==0 or .layer==$l)) | {id,file,symbol,title,priority,ancestry,reopened}]' "$STATE" ;;
+
+  fixplan)
+    # Everything the fixers should take now: confirmed `fix` entries without a commit, plus the P2/P3 batch
+    # (`fix-later`) once the layer is converged-pending. Grouped by file; a file with three fixes already
+    # is a rewrite, not another patch.
+    need; [ -n "$LAYER" ] || die "--layer required"
+    ST="$(LAYER_STATUS "$LJ")"
+    jq -c --argjson l "$LJ" --arg st "$ST" "$JQ_REC"'
+      rec as $ly
+      | [ .ledger[] | select(.layer==$l and (.fix_commit // "")=="" and (.verdict=="fix" or (.verdict=="fix-later" and ($st=="converged-pending" or $st=="confirming"))))
+          | {id, file, symbol, title, priority, verdict, evidence} ]
+      | group_by(.file) | map({file: .[0].file, findings: ., count: length,
+          prior_fixes: (($ly.fix_counts // {})[.[0].file] // 0),
+          rewrite: ((($ly.fix_counts // {})[.[0].file] // 0) >= 3),
+          rewritten_before: ((($ly.rewritten_files // []) | index(.[0].file)) != null)})
+      | {layer:$l, status:$st, files: ., total: (map(.count)|add // 0)}' "$STATE" ;;
+
+  record-round)
+    need; [ -n "$LAYER" ] || die "--layer required"
+    [ "$LAYER" = union ] && ensure_union
+    P="$(jq -c --argjson l "$LJ" '[.ledger[] | select(.verdict=="pending" and .layer==$l) | .id]' "$STATE")"
+    [ "$P" = "[]" ] || { echo "sarp-state: refusing to record a round with unadjudicated findings: $P" >&2; exit 1; }
+    RIN="$(jq -c '.')"
+    for k in round tree head seconds all_completed findings; do
+      jq -e --arg k "$k" 'has($k) and .[$k] != null' <<<"$RIN" >/dev/null || die "round object lacks '$k' (a round that did not run is not recorded; relaunch it)"
+    done
+    R="$(jq -r .round <<<"$RIN")"
+    jq -e --argjson l "$LJ" --argjson r "$R" '.rounds[]? | select(.layer==$l and .round==$r)' "$STATE" >/dev/null 2>&1 && die "layer $LAYER round $R is already recorded"
+    # The union gate has its own, small cap: on a large diff every whole-diff round is a fresh sample that
+    # finds something, so "rounds to silence" never ends (a real run: 15 union rounds, 26 hours, 4/3/3/5/4/3/3/3/3/4/2/4/2/3/3).
+    if [ "$LAYER" = union ]; then CAP="$(jq -r '.config.union_rounds // 30' "$STATE")"; else CAP="$(jq -r '.config.rounds // 60' "$STATE")"; fi
+    if [ "$R" -gt "$CAP" ]; then
+      set_layer_fields "$LJ" '{status:"capped", capped_at:'"$R"'}'
+      progress "L$LAYER r$R refused: over the round cap ($CAP); layer capped"
+      die "layer $LAYER round $R is above the cap of $CAP rounds; the layer is capped and reported, never asked about"
+    fi
+    [ -n "$REPO_DIR" ] || REPO_DIR="$(jq -r '.config.repo_root // empty' "$STATE")"
+    BASE="$(layer_field "$LJ" base)"; HEAD="$(jq -r .head <<<"$RIN")"
+    PATCH_ID=null
+    if [ -n "$REPO_DIR" ] && [ -n "$BASE" ] && git -C "$REPO_DIR" rev-parse -q --verify "$HEAD^{commit}" >/dev/null 2>&1; then
+      pid="$(git -C "$REPO_DIR" diff "$BASE" "$HEAD" 2>/dev/null | git patch-id --stable 2>/dev/null | cut -d' ' -f1 || true)"
+      [ -n "$pid" ] && PATCH_ID="\"$pid\""
+    fi
+    # A round is clean when every reviewer finished undegraded on an unchanged tree and it raised
+    # nothing that is (or still is) real: pending, fix, blocked, needs-human, or a reopened entry.
+    # fix-later (the P2/P3 batch) does not break clean; declined P3/copy/duplicates/refutations do not either.
+    CLEAN="$(jq -r --argjson l "$LJ" --argjson r "$R" --argjson rin "$RIN" '
+      ($rin.all_completed == true and ($rin.transient // false) == false and ($rin.rate_limited // false) == false
+       and ($rin.status // "") != "refused"
+       and (($rin.reviewers // {}) | to_entries | all(.value.status == "completed" and (.value.degraded // false) == false)))
+      and ([.ledger[] | select(.layer==$l and .last_seen_round==$r and (.verdict=="fix" or .verdict=="pending" or .verdict=="blocked" or .verdict=="needs-human"))] | length == 0)' "$STATE")"
+    REC="$(jq -c --argjson l "$LJ" --argjson clean "$CLEAN" --argjson pid "$PATCH_ID" '
+      {layer:$l, round, tree, head, seconds, all_completed, rate_limited:(.rate_limited // false), transient:(.transient // false),
+       status:(.status // "completed"), reviewers:(.reviewers // {}), raw_findings:(.findings|length), patch_id:$pid, clean:$clean,
+       recorded_at:(now|todate)}' <<<"$RIN")"
+    jq --argjson r "$REC" '.rounds += [$r]' "$STATE" | write
+    # streak = trailing clean rounds sharing this round's patch_id; target = 1 unless the layer ever took a fix
+    STREAK="$(jq -r --argjson l "$LJ" --argjson pid "$PATCH_ID" '
+      [.rounds[] | select(.layer==$l)] | reverse
+      | reduce .[] as $x ({n:0, stop:false}; if .stop then . elif ($x.clean == true and $x.patch_id != null and $x.patch_id == $pid) then .n += 1 else .stop = true end) | .n' "$STATE")"
+    FIXED="$(jq -r --argjson l "$LJ" '[.ledger[] | select(.layer==$l and .verdict=="fix")] | length' "$STATE")"
+    TARGET=2; [ "$FIXED" -eq 0 ] && TARGET=1
+    PENDING_P2="$(jq -r --argjson l "$LJ" '[.ledger[] | select(.layer==$l and .verdict=="fix-later" and (.fix_commit // "")=="")] | length' "$STATE")"
+    ST="$(LAYER_STATUS "$LJ")"; NEW="$ST"; NOTE=""
+    P2B="$(layer_field "$LJ" p2_batches)"; P2B="${P2B:-0}"; BMAX="$(batch_limit)"
+    case "$ST" in
+      converged|capped|blocked|needs-human|merged|landed) NEW="$ST" ;;
+      confirming)
+        # the single round after a fix wave (P2/P3 batch or gate fix): clean = done with this cycle, unless it
+        # confirmed new fix-later entries, which take another batch while the limit allows
+        if [ "$CLEAN" = true ] && [ "$PENDING_P2" -gt 0 ] && { [ "$BMAX" -eq 0 ] || [ "$P2B" -lt "$BMAX" ]; }; then
+          NEW=converged-pending; set_layer_fields "$LJ" "{p2_batches:$((P2B+1))}"
+        elif [ "$CLEAN" = true ]; then
+          GT="$(layer_field "$LJ" gate_tree)"; T="$(jq -r .tree <<<"$RIN")"
+          if [ -n "$GT" ] && [ "$GT" = "$T" ]; then NEW=converged; else NEW=gating; fi
+          if [ "$PENDING_P2" -gt 0 ]; then NOTE=" ($PENDING_P2 P2/P3 left open after $P2B batches)"; fi
+        else NEW=reviewing; fi ;;
+      *)
+        if [ "$CLEAN" = true ] && [ "$STREAK" -ge "$TARGET" ]; then
+          if [ "$PENDING_P2" -gt 0 ] && { [ "$BMAX" -eq 0 ] || [ "$P2B" -lt "$BMAX" ]; }; then NEW=converged-pending; set_layer_fields "$LJ" "{p2_batches:$((P2B+1))}"
+          elif [ "$PENDING_P2" -gt 0 ]; then NEW=gating; NOTE=" ($PENDING_P2 P2/P3 left open after $P2B batches)"
+          else NEW=gating; fi
+        else NEW=reviewing; fi ;;
+    esac
+    if [ "$NEW" = gating ]; then
+      # the gate already passed on this exact tree (gate ran, no fix followed): nothing left to prove
+      GT="$(layer_field "$LJ" gate_tree)"; T="$(jq -r .tree <<<"$RIN")"
+      [ -n "$GT" ] && [ "$GT" = "$T" ] && NEW=converged
+    fi
+    if [ "$NEW" = reviewing ] && [ "$R" -ge "$CAP" ]; then NEW=capped; NOTE=" (cap $CAP reached without convergence)"; fi
+    set_layer_fields "$LJ" "{status:\"$NEW\", streak:$STREAK, streak_target:$TARGET, last_round:$R}"
+    FIXN="$(jq -r --argjson l "$LJ" --argjson r "$R" '[.ledger[] | select(.layer==$l and .last_seen_round==$r and .verdict=="fix")] | length' "$STATE")"
+    DECN="$(jq -r --argjson l "$LJ" --argjson r "$R" '[.ledger[] | select(.layer==$l and .last_seen_round==$r and (.verdict|startswith("decline")))] | length' "$STATE")"
+    RAW="$(jq -r '.findings|length' <<<"$RIN")"; SECS="$(jq -r .seconds <<<"$RIN")"
+    LINE="L$LAYER r$R clean=$CLEAN raw=$RAW fix=$FIXN declined=$DECN p2-later=$PENDING_P2 streak=$STREAK/$TARGET status=$NEW secs=$SECS$NOTE"
+    progress "$LINE"
+    save_dismissed || true
+    jq -nc --arg line "$LINE" --argjson l "$LJ" --argjson r "$R" --arg st "$NEW" --argjson clean "$CLEAN" --argjson streak "$STREAK" --argjson target "$TARGET" \
+      '{layer:$l, round:$r, status:$st, clean:$clean, streak:$streak, target:$target, line:$line,
+        next:(if $st=="reviewing" then "adjudicate nothing more; the driver relaunches this layer"
+              elif $st=="converged-pending" then "sarp-state fixplan: fix the P2/P3 batch in one wave, then one confirmation round"
+              elif $st=="gating" then "run-checks --scope full in the worktree, then sarp-state gate-result"
+              elif $st=="confirming" then "one more review round (the driver launches it)"
+              elif $st=="converged" then "done; nothing to launch"
+              elif $st=="capped" then "capped; reported as not converged, never asked about"
+              else $st end)}' ;;
+
+  gate-result)
+    need; [ -n "$LAYER" ] || die "--layer required"; [ -d "${REPO_DIR:-/nonexistent}" ] || die "--repo-dir <worktree> required"
+    G="$(jq -c '.')"; GST="$(jq -r '.status // "failed"' <<<"$G")"
+    T="$(git -C "$REPO_DIR" rev-parse 'HEAD^{tree}')"
+    LAST_T="$(jq -r --argjson l "$LJ" '[.rounds[] | select(.layer==$l)] | last | .tree // ""' "$STATE")"
+    CYC="$(layer_field "$LJ" gate_cycles)"; CYC="${CYC:-0}"
+    case "$GST" in
+      passed|no_checks_found)
+        if [ "$T" = "$LAST_T" ]; then NEW=converged; else NEW=confirming; fi
+        set_layer_fields "$LJ" "{status:\"$NEW\", gate_tree:\"$T\", gate_status:\"$GST\"}"
+        progress "L$LAYER gate $GST on $(printf '%.12s' "$T") -> $NEW"
+        jq -nc --argjson l "$LJ" --arg st "$NEW" --arg g "$GST" '{layer:$l, gate:$g, status:$st,
+          next:(if $st=="converged" then "done" else "one confirmation review round (the driver launches it)" end)}' ;;
+      *)
+        CYC=$((CYC+1))
+        if [ "$CYC" -gt 3 ]; then
+          set_layer_fields "$LJ" "{status:\"needs-human\", gate_cycles:$CYC, needs_human_reason:\"the full gate failed $CYC times\"}"
+          progress "L$LAYER gate failed (cycle $CYC) -> needs-human"
+          jq -nc --argjson l "$LJ" --argjson c "$CYC" '{layer:$l, gate:"failed", status:"needs-human", cycles:$c, next:"reported at the checkpoint; nothing more to fix here"}'
+        else
+          seq="$(jq --argjson l "$LJ" '[.ledger[] | select(.layer==$l)] | length' "$STATE")"
+          NEWENTRIES="$(jq -c --argjson l "$LJ" --argjson s "$seq" --argjson cyc "$CYC" '
+            [.checks[] | select(.exit != 0)] | to_entries | map(.value + {idx: .key}) | map({
+              id: ((if $l=="union" then "U" else "L" + ($l|tostring) end) + "-" + ((($s + .idx + 1)|tostring) | if length<3 then ("0"*(3-length))+. else . end)),
+              fingerprint: ("gate|" + .name + "|" + ($cyc|tostring)), layer:$l, tool:"gate", file: .name, symbol:"", title: ("gate failure: " + .name + " (" + .cmd + ")"),
+              body: .output_tail, priority:"P1", verdict:"fix", decided_by:"policy", evidence:("run-checks " + .name + " exit " + (.exit|tostring) + ": " + (.output_tail | .[-300:])),
+              first_seen_round:0, last_seen_round:0, recurrence:1, gate_cycle:$cyc})' <<<"$G")"
+          jq --argjson e "$NEWENTRIES" --argjson l "$LJ" --argjson c "$CYC" "$JQ_UPD"'.ledger += $e | upd(. + {status:"gating", gate_cycles:$c})' "$STATE" | write
+          progress "L$LAYER gate failed (cycle $CYC): $(jq -r '.failures|join(",")' <<<"$G") -> $(jq 'length' <<<"$NEWENTRIES") gate-fix entries"
+          jq -nc --argjson l "$LJ" --argjson c "$CYC" --argjson e "$NEWENTRIES" '{layer:$l, gate:"failed", status:"gating", cycles:$c, entries:($e|map(.id)),
+            next:"sarp-state fixplan: one fixer wave for the gate failures, then run-checks --scope full again"}'
+        fi ;;
+    esac ;;
+
+  summary)
+    need
+    jq -r '
+      def cnt(f): [f] | length;
+      "run \(.config.run_id // "?") phase=\(.config.phase // "?") layers=\(.layers|length) rounds=\(.rounds|length) ledger=\([.ledger[]|select(.layer!="prior")]|length) fixes=\([.ledger[]|select(.verdict=="fix")]|length) needs-human=\([.ledger[]|select(.verdict=="needs-human")]|length) dismissed-by-earlier-runs=\([.ledger[]|select(.layer=="prior")]|length)",
+      (.layers[] as $L
+        | ([.ledger[] | select(.layer==$L.n and .verdict=="pending")] | length) as $pend
+        | ([.ledger[] | select(.layer==$L.n and .verdict=="fix" and (.fix_commit // "")=="")] | length) as $tofix
+        | ([.ledger[] | select(.layer==$L.n and .verdict=="fix-later" and (.fix_commit // "")=="")] | length) as $later
+        | ([.rounds[] | select(.layer==$L.n)] | length) as $rn
+        | (($L.fix_counts // {}) | to_entries | map(.value) | max // 0) as $maxfix
+        | "L\($L.n) \($L.status // "active")\tround=\($rn) streak=\($L.streak // 0)/\($L.streak_target // "?") pending=\($pend) to-fix=\($tofix) p2-later=\($later) max-fixes-one-file=\($maxfix)\(if ($L.gate_cycles // 0) > 0 then " gate-cycles=\($L.gate_cycles)" else "" end)\(if $L.needs_human_reason then " (" + $L.needs_human_reason + ")" else "" end)\t\($L.branch // "")"),
+      (if .union then "union \(.union.status // "active")\tround=\([.rounds[]|select(.layer=="union")]|length)/\(.config.union_rounds // 30) streak=\(.union.streak // 0)/\(.union.streak_target // "?") pending=\([.ledger[]|select(.layer=="union" and .verdict=="pending")]|length) to-fix=\([.ledger[]|select(.layer=="union" and .verdict=="fix" and (.fix_commit // "")=="")]|length)" else empty end)' "$STATE" ;;
+
+  resume)
+    need
+    jq -r '
+      (.layers | map(.status // "active")) as $s
+      | "phase: \(.config.phase // "unknown")   run: \(.config.run_id // "?")   checkout: \(.config.repo_root // "?")",
+        "agents: verifier=\(.config.verifier_engine // .config.agent_engine // "?")   fixer=\(.config.fixer_engine // .config.agent_engine // "?")   reviewers=\((.config.reviewers // []) | if type=="array" then join(",") else tostring end)",
+        "layers: \($s|length) — " + ([($s|group_by(.)[] | "\(.[0])=\(length)")] | join(" ")),
+        "pending findings: \([.ledger[]|select(.verdict=="pending")]|length)   to-fix: \([.ledger[]|select(.verdict=="fix" and (.fix_commit // "")=="")]|length)   p2 batches waiting: \([.layers[]|select(.status=="converged-pending")]|length)",
+        "needs-human: \([.ledger[]|select(.verdict=="needs-human")]|map(.id)|join(" "))",
+        "checkpoint: \(.config.checkpoint // "not yet")   trunk PR: \(.config.trunk_pr.status // "not yet")   finished: \(.config.finished_at // "no")",
+        "next: " + (if (.config.finished_at // "") != "" then "nothing; the run is finished"
+                    elif ($s | all(. == "converged" or . == "capped" or . == "blocked" or . == "needs-human" or . == "landed" or . == "merged")) then
+                      (if ((.union.status // "") | IN("converged","capped")) then "union gate is \(.union.status): Step 8 now — move the branch, stack-check, sarp-pr, finish (references/finalize.md); no more rounds"
+                       elif .union then "union gate in progress (\(.union.status), \([.rounds[]|select(.layer=="union")]|length)/\(.config.union_rounds // 30) rounds): adjudicate, record-round --layer union, next round (references/finalize.md)"
+                       else "every layer is terminal: propagate, checkpoint, union gate, hand back (references/finalize.md)" end)
+                    elif ([.ledger[]|select(.verdict=="pending")]|length) > 0 then "adjudicate the pending findings (sarp-agent verifiers), then record-round"
+                    elif ($s | any(. == "converged-pending")) then "sarp-state fixplan on the converged-pending layers; one fixer wave; the driver runs the confirmation round"
+                    elif ($s | any(. == "gating")) then "run-checks --scope full on the gating layers, then gate-result"
+                    else "start sarp-drive in the background and wait for its exit line" end),
+        "notes: \((.notes // []) | length) (sarp-state get .notes)"' "$STATE"
+    [ -e "$RUN_DIR/driver.lock" ] && kill -0 "$(cat "$RUN_DIR/driver.lock" 2>/dev/null)" 2>/dev/null && echo "driver: running (pid $(cat "$RUN_DIR/driver.lock"))" || echo "driver: not running"
+    [ -s "$RUN_DIR/progress.log" ] && { echo "last progress:"; { grep -v ' dismissed: [0-9]* saved to ' "$RUN_DIR/progress.log" || true; } | tail -n 5 | sed 's/^/  /'; } ;;
+
+  finish)
+    need
+    save_dismissed || true
+    DEL=0; SZ="$(du -sh "$RUN_DIR/rounds" 2>/dev/null | cut -f1 || echo 0)"
+    [ -d "$RUN_DIR/rounds" ] && { rm -rf "$RUN_DIR/rounds"; DEL=1; }
+    rm -f "$RUN_DIR"/agents/*.prompt 2>/dev/null || true
+    rm -f "$RUN_DIR/driver.lock" "$RUN_DIR/driver.start" "$RUN_DIR/driver.state.json" 2>/dev/null || true
+    STALE=0; for d in "$RUN_DIR".stale-*; do [ -d "$d" ] && { rm -rf "$d"; STALE=$((STALE+1)); }; done
+    jq '.config.finished_at = (now|todate)' "$STATE" | write
+    progress "FINISH rounds/ removed ($SZ), $STALE stale sibling run dir(s) removed; state.json and progress.log kept"
+    jq -nc --argjson d "$DEL" --arg sz "$SZ" --argjson st "$STALE" --arg run "$RUN_DIR" '{finished:true, rounds_removed:($d==1), rounds_size:$sz, stale_dirs_removed:$st, kept:[($run+"/state.json"),($run+"/progress.log")]}' ;;
+
+  set-plan)
+    need
+    P="$(jq -c '{layers,config:(.config // {})}')"
+    # a plan that moves loc_target moves the band with it (new-style states only; an explicit band in the plan wins)
+    jq --argjson p "$P" "$JQ_SIZE"'.layers = $p.layers | .config += $p.config
+      | if (($p.config | has("loc_target")) and (.config | has("loc_band_top")) and (($p.config | has("loc_band_top") or has("loc_max")) | not))
+        then .config += sizekeys((.config.loc_target | tonumber? // 400)) else . end' "$STATE" | write
+    # what earlier runs on this branch dismissed enters the ledger now, before the first round is launched
+    jq -e '.config.dismissed_loaded' "$STATE" >/dev/null 2>&1 || import_dismissed >/dev/null 2>&1 || true
+    jq -c '{layers,config}' "$STATE" ;;
+
+  import-dismissed)
+    need; import_dismissed ;;
+
+  set-config)
+    need; [ -n "$KEY" ] || die "set-config takes --key K --value V (free-form config blobs are gone; use 'note' for annotations)"
+    case "$KEY" in
+      run_id|phase|repo_root|stack_root_sha|oracle_tag|oracle_sha|feature_branch|feature_tip|feature_original_sha|integration_branch|trunk|reviewers|parallel|rounds|union_rounds|loc_target|files_target|copy|prs|trunk_pr|agent_engine|verifier_engine|fixer_engine|harness|gate|checkpoint|pr_summary|layer_ceiling_enforced|union|union_gate|steer|timeout|split_invariants|uncertainties|size_reasons|fix_priority|loc_band_top|loc_max|dismissed|dismissed_dir) : ;;
+      *) die "config key '$KEY' is not allow-listed (run 'sarp-state note' for free text; add the key to the list if it is a real setting)" ;;
+    esac
+    if [ "$KEY" = fix_priority ]; then case "$VALUE" in P2|P3) : ;; *) die "fix_priority is P2 or P3 (got '$VALUE')" ;; esac; fi
+    if { [ "$KEY" = rounds ] || [ "$KEY" = union_rounds ] || [ "$KEY" = fix_priority ]; } && [ "$(jq '.rounds|length' "$STATE")" -gt 0 ]; then
+      die "config.$KEY is frozen once a round is recorded: the round caps and the fix floor are set at launch, never turned mid-run; the cap is the run's answer to 'keep going' (a run raised it 30 -> 40 -> 50 and spent 26 hours in the union gate; capped is a reported outcome)"
+    fi
+    if jq -e . >/dev/null 2>&1 <<<"$VALUE"; then V="$VALUE"; else V="$(jq -Rn --arg v "$VALUE" '$v')"; fi
+    # loc_target moves the size band with it on a state that carries one; set loc_band_top / loc_max afterwards to override
+    jq --arg k "$KEY" --argjson v "$V" "$JQ_SIZE"'.config[$k] = $v
+      | if ($k == "loc_target" and (.config | has("loc_band_top"))) then .config += sizekeys(($v | tonumber? // 400)) else . end' "$STATE" | write
+    jq -c --arg k "$KEY" '{($k): .config[$k]}' "$STATE" ;;
+
+  annotate)
+    need; [ -n "$ID" ] && [ -n "$KEY" ] || die "--id and --key required"
+    case "$KEY" in ancestry|note) : ;; *) die "annotate key '$KEY' is not allow-listed" ;; esac
+    jq -e --arg id "$ID" '.ledger[] | select(.id==$id)' "$STATE" >/dev/null || die "no entry $ID"
+    jq --arg id "$ID" --arg k "$KEY" --arg v "$VALUE" '.ledger |= map(if .id==$id then .[$k]=$v else . end)' "$STATE" | write
+    jq -c --arg id "$ID" '.ledger[] | select(.id==$id) | {id, ancestry, note}' "$STATE" ;;
+
+  note)
+    need; [ -n "$EXPR" ] || die "note TEXT"
+    jq --arg t "$EXPR" '.notes = ((.notes // []) + [{at:(now|todate), text:$t}])' "$STATE" | write
+    jq -c '.notes | last' "$STATE" ;;
+
+  rehome-layer)
+    need; [ -n "$FROM" ] && [ -n "$TO" ] || die "--from and --to required"
+    jq --argjson from "$FROM" --argjson to "$TO" '
+      .ledger |= map(if .layer==$from then .layer=$to else . end)
+      | .rounds |= map(if .layer==$from then .layer=$to else . end)' "$STATE" | write
+    jq -c --argjson to "$TO" '[.ledger[] | select(.layer==$to) | {id,layer,verdict}]' "$STATE" ;;
+
+  rename-fingerprint)
+    need; [ -n "$FINGERPRINT" ] && [ -n "$ID" ] || die "--fingerprint and --id required"
+    [ "$(jq --arg fp "$FINGERPRINT" '[.ledger[] | select(.fingerprint==$fp)] | length' "$STATE")" -eq 1 ] || die "fingerprint must match exactly one entry"
+    jq --arg fp "$FINGERPRINT" --arg id "$ID" '
+      .ledger |= map(if .fingerprint==$fp then .id=$id else . end)' "$STATE" | write
+    jq -c --arg fp "$FINGERPRINT" '.ledger[] | select(.fingerprint==$fp) | {id,fingerprint,layer,verdict}' "$STATE" ;;
+
+  set-layer)
+    need; [ -n "$LAYER" ] || die "--layer required"
+    case "$STATUS" in ""|active|reviewing|converged-pending|confirming|gating|converged|capped|blocked|needs-human|merged|landed) : ;; *) die "unknown layer status '$STATUS'" ;; esac
+    jq --argjson l "$LJ" --arg s "$STATUS" --arg pr "$PR" --arg u "$PRURL" --arg h "$HEADSHA" '
+      if ([.layers[] | select(.n==$l)] | length) == 0 then .layers += [{n:$l}] else . end
+      | .layers |= map(if .n==$l then . + (if $s!="" then {status:$s} else {} end)
+                        + (if $pr!="" then {pr_number:($pr|tonumber)} else {} end)
+                        + (if $u!="" then {pr_url:$u} else {} end)
+                        + (if $h!="" then {head_sha:$h} else {} end) else . end)' "$STATE" | write
+    jq -c --argjson l "$LJ" '.layers[] | select(.n==$l)' "$STATE" ;;
+
+  get) need; jq -c "${EXPR:-.}" "$STATE" ;;
+  *) echo "sarp-state: unknown command '$CMD' (--help)" >&2; exit 4 ;;
+esac

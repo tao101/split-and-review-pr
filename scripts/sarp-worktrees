@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# sarp-worktrees — one worktree per active layer, so layers can be reviewed and fixed concurrently.
+#
+#   sarp-worktrees create --branches L1,L2,... [--state <state.json>] [--root <dir>]  -> JSON map branch -> path
+#   sarp-worktrees remove-all                  [--state <state.json>] [--root <dir>]  -> removes every sarp worktree
+#   sarp-worktrees status                                                             -> JSON list
+#
+# THE RUN OWNS ONE CHECKOUT: config.repo_root in state, the worktree the skill was started in. With
+# --state, every path here derives from it and never from the cwd, so a session whose cwd drifted into
+# another checkout of the same repository (the primary checkout, a worktree manager's workspace) still creates
+# the layer worktrees next to the run checkout and links its dependency dirs. Two real runs started in
+# a managed worktree drifted into the primary checkout and left it detached on a layer commit.
+#
+# INVARIANT: no propagation while any layer worktree exists, and no layer worktree while a propagation
+# is in flight. `git rebase --update-refs` silently skips any branch checked out in a worktree (exit 0,
+# no warning), which breaks the stack's ancestry; `remove-all` before `propagate` is what keeps it
+# whole, and stack-check's NO-WORKTREE check enforces it.
+#
+# Dependency dirs (node_modules, .venv, vendor, target) are symlinked from the main checkout so a
+# worktree can run the project's checks without a per-worktree install.
+set -euo pipefail
+CMD="${1-}"; shift || true
+BRANCHES=""; ROOT=""; STATE=""
+while [ $# -gt 0 ]; do case "$1" in
+  --branches) BRANCHES="$2"; shift 2 ;; --root) ROOT="$2"; shift 2 ;; --state) STATE="$2"; shift 2 ;;
+  *) echo "sarp-worktrees: unknown argument $1" >&2; exit 4 ;; esac; done
+command -v jq >/dev/null || { echo "jq required" >&2; exit 5; }
+MAIN=""
+[ -z "$STATE" ] || MAIN="$(jq -r '.config.repo_root // empty' "$STATE" 2>/dev/null)"
+if [ -n "$MAIN" ]; then
+  HERE="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  [ "$HERE" = "$MAIN" ] || echo "sarp-worktrees: cwd is ${HERE:-not a checkout}; the run checkout is $MAIN — working there" >&2
+  cd "$MAIN"
+else
+  MAIN="$(git rev-parse --show-toplevel)"
+fi
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir)"
+[ -n "$ROOT" ] || ROOT="$(dirname "$MAIN")/.sarp-wt-$(basename "$MAIN")"
+DEPS=(node_modules .venv venv vendor target .pnpm-store)
+
+case "$CMD" in
+  create)
+    [ -n "$BRANCHES" ] || { echo "--branches required" >&2; exit 4; }
+    mkdir -p "$ROOT"
+    IFS=',' read -r -a BS <<<"$BRANCHES"
+    for b in "${BS[@]}"; do
+      d="$ROOT/$(printf '%s' "$b" | tr '/' '_')"
+      if [ -d "$d" ]; then
+        # already there: it must hold this branch, else it is stale
+        [ "$(git -C "$d" branch --show-current)" = "$b" ] || { git worktree remove --force "$d"; git worktree add -q "$d" "$b"; }
+      else
+        git worktree add -q "$d" "$b"
+      fi
+      for dep in "${DEPS[@]}"; do [ -e "$MAIN/$dep" ] && [ ! -e "$d/$dep" ] && ln -s "$MAIN/$dep" "$d/$dep"; done
+      printf '%s\t%s\n' "$b" "$d"
+    done | jq -R -s 'split("\n") | map(select(length>0) | split("\t") | {key:.[0], value:.[1]}) | from_entries' ;;
+  remove-all)
+    [ -d "${ROOT}" ] || { echo '{"removed":0}'; exit 0; }
+    n=0
+    for d in "$ROOT"/*/; do [ -d "$d" ] || continue; git worktree remove --force "$d" && n=$((n+1)); done
+    git worktree prune; rmdir "$ROOT" 2>/dev/null || true
+    echo "{\"removed\":$n}" ;;
+  status)
+    git worktree list --porcelain | awk '/^worktree /{p=$2} /^branch /{print p"\t"$2} /^detached/{print p"\t(detached)"}' \
+      | jq -R -s 'split("\n") | map(select(length>0) | split("\t") | {path:.[0], branch:.[1]})' ;;
+  *) echo "sarp-worktrees: create | remove-all | status" >&2; exit 4 ;;
+esac
