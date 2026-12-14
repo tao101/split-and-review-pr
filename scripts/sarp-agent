@@ -5,7 +5,7 @@
 #              [--cwd <dir>] [--timeout 1200] [--engine <selector>] [--check-paths <f>...]
 #
 # THE ENGINE IS A SELECTOR, ONE PER ROLE GROUP, DEFAULT CODEX. A selector is one of:
-#   codex         `codex exec` on gpt-6-astra at medium, hermetic CODEX_HOME (auth + model only; no MCP,
+#   codex         `codex exec` on gpt-6.3-astra at medium, hermetic CODEX_HOME (auth + model only; no MCP,
 #                 no plugins), sandboxed by role: verifier/reader --sandbox read-only (cannot write
 #                 anywhere), fixer/rewriter --sandbox workspace-write (may edit only under --cwd).
 #   claude-opus   `claude -p --agent sarp-<role> --model opus` — the definitions under
@@ -103,14 +103,14 @@ run_codex() { # one attempt; leaves the final message in $OUT, the event stream 
   [ -e "$home/auth.json" ] || ln -s "${CODEX_HOME:-$HOME/.codex}/auth.json" "$home/auth.json"
   # Written once, not on every call: the home is shared by concurrent agents, and codex appends its own
   # project-trust entries to this file; truncating it under a running agent would be a race.
-  { [ -f "$home/config.toml" ] && grep -q '^model = "gpt-6-astra"' "$home/config.toml" && grep -q "^model_reasoning_effort = \"$EFFORT\"" "$home/config.toml"; } \
-    || printf 'model = "gpt-6-astra"\nmodel_reasoning_effort = "%s"\n' "$EFFORT" > "$home/config.toml"
+  { [ -f "$home/config.toml" ] && grep -q '^model = "gpt-6.3-astra"' "$home/config.toml" && grep -q "^model_reasoning_effort = \"$EFFORT\"" "$home/config.toml"; } \
+    || printf 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "%s"\n' "$EFFORT" > "$home/config.toml"
   [ "$WRITER" -eq 1 ] && mode=workspace-write || mode=read-only
-  MODEL="gpt-6-astra"
+  MODEL="gpt-6.3-astra"
   : > "$OUT"
   # </dev/null: with no prompt argument codex reads stdin; the prompt is positional here, so stdin is closed.
   CODEX_HOME="$home" "${NICE[@]}" timeout --kill-after=10s "$TIMEOUT" codex exec --ephemeral --json --skip-git-repo-check \
-      -C "$CWD" --sandbox "$mode" --model gpt-6-astra -c "model_reasoning_effort=\"$EFFORT\"" \
+      -C "$CWD" --sandbox "$mode" --model gpt-6.3-astra -c "model_reasoning_effort=\"$EFFORT\"" \
       -o "$OUT" "$(cat "$PROMPT")" </dev/null >"$RAW" 2>"$ERR" || true
 }
 codex_fail_text() {

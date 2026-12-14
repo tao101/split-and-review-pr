@@ -123,7 +123,7 @@ CODEX_ERR="$WORK/codex.stderr"
 if [ -n "$HOME_DIR" ]; then
   mkdir -p "$HOME_DIR"
   [ -e "$HOME_DIR/auth.json" ] || ln -s "${CODEX_HOME:-$HOME/.codex}/auth.json" "$HOME_DIR/auth.json"
-  printf 'model = "gpt-6-astra"\nmodel_reasoning_effort = "medium"\n' > "$HOME_DIR/config.toml"
+  printf 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "medium"\n' > "$HOME_DIR/config.toml"
   if [ "$STEER" -eq 1 ]; then
     {
       echo '## Code Review Rules'
@@ -148,9 +148,9 @@ if [ -n "$HOME_DIR" ]; then
     rm -f "$HOME_DIR/AGENTS.md"
   fi
   export CODEX_HOME="$HOME_DIR"
-  set -- codex exec review --json --ephemeral --model gpt-6-astra -c 'model_reasoning_effort="medium"'
+  set -- codex exec review --json --ephemeral --model gpt-6.3-astra -c 'model_reasoning_effort="medium"'
 else
-  set -- codex exec review --json --ephemeral --ignore-user-config --ignore-rules --model gpt-6-astra -c 'model_reasoning_effort="medium"'
+  set -- codex exec review --json --ephemeral --ignore-user-config --ignore-rules --model gpt-6.3-astra -c 'model_reasoning_effort="medium"'
 fi
 if [ -n "${COMMIT:-}" ]; then set -- "$@" --commit "$COMMIT_SHA"; else set -- "$@" --base "$BASE_SHA"; fi
 [ -z "$TITLE" ] || set -- "$@" --title "$TITLE"

@@ -74,7 +74,7 @@ Update with `git -C ~/.claude/skills/split-and-review-pr pull`. Do not update wh
 - At least one of: Codex CLI (signed in), Claude Code
 - Optional: the CodeRabbit CLI as an extra reviewer
 
-The Codex roles run `gpt-6-astra` at medium effort and the Claude roles run Opus (or Fable) at medium effort. The model names are set in `scripts/codex-review` and `scripts/sarp-agent`; change them there if your account has different models.
+The Codex roles run `gpt-6.3-astra` at medium effort and the Claude roles run Opus (or Fable) at medium effort. The model names are set in `scripts/codex-review` and `scripts/sarp-agent`; change them there if your account has different models.
 
 ## Use
 

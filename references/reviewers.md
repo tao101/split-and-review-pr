@@ -86,7 +86,7 @@ Each guard belongs inside the recipe that runs the command, not in a note beside
 
 **Run it hermetic and steered — always.** `codex-review --home <dir> --declined-file <f>` builds a
 per-round `CODEX_HOME`: `auth.json` symlinked from the real home, a two-line `config.toml` (model,
-`model_reasoning_effort = "medium"`, model `gpt-6-astra`), and an `AGENTS.md` whose `## Code Review Rules` carry the P0–P2
+`model_reasoning_effort = "medium"`, model `gpt-6.3-astra`), and an `AGENTS.md` whose `## Code Review Rules` carry the P0–P2
 definitions (P0–P3 when `config.fix_priority` is `P3`: `sarp-review-round` then passes `--fix-floor P3`), the copy rule, and every adjudicated finding on the layer, what earlier runs on the branch dismissed included. Measured 2026-09-05 on the
 same review: **27 s steered against 96 s unsteered**; the unsteered run executed ten plugin, skill and
 MCP commands mid-review from the user's config, the steered one executed two `git`/`sed` reads and
@@ -99,7 +99,7 @@ benchmark, so a round produces almost nothing to decline and little to verify. M
 steered rounds on six real runs: 36–60 s median, p95 ≤ 111 s outside a monorepo; ~5 min median in a
 large monorepo. The wrapper's default timeout is 900 s; pass `--timeout` for a monorepo. Across
 thirteen runs 55–100% of what it raised was P2/P3, which `sarp-ingest` settles before a verifier.
-It draws on the ChatGPT window. Its findings are refuted and fixed through `sarp-agent` on the role group's selector (`codex` by default — gpt-6-astra at medium, sandboxed by role; `claude-opus` or `claude-fable` for the `sarp-*` definitions on that model; `verifier:` and `fixer:` choose per group), as are everyone's — a fresh context with a refute-first prior, never the reviewing session.
+It draws on the ChatGPT window. Its findings are refuted and fixed through `sarp-agent` on the role group's selector (`codex` by default — gpt-6.3-astra at medium, sandboxed by role; `claude-opus` or `claude-fable` for the `sarp-*` definitions on that model; `verifier:` and `fixer:` choose per group), as are everyone's — a fresh context with a refute-first prior, never the reviewing session.
 
 
 Use `codex exec review`, not `codex review`. The top-level `codex review` has no `--json` and no
