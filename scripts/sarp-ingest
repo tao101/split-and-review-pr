@@ -12,15 +12,20 @@
 # guessing one (2/94 sampled verifiers ran the ancestry test themselves; 86/94 answered "yes").
 # The finding bodies never enter the orchestrator's context unless they survive.
 #
-# SCOPE: only a finding anchored in this branch's own changes is adjudicated. The branch's changes, as
-# of the tree the round reviewed, are the post-image hunks of `git diff stack_root..<round head>` — every
-# line any layer or fix wrote. A finding whose file is not in that diff, or whose cited lines sit more
-# than SCOPE_SLACK lines from any hunk of that file, is about code this branch did not write: it is
-# `decline-scope`, backlog for some other branch, never this run's work, and no verifier is spent on it.
+# SCOPE: ONLY THE DIFF IS REVIEWED. The diff, as of the tree the round reviewed, is
+# `git diff stack_root..<round head>`: every line any layer or fix added or changed, and every place
+# where it removed lines (a removal is part of the diff). A finding is adjudicated only when it cites a
+# file of that diff and lines within SCOPE_SLACK of one of its hunks. Anything else — no file cited, a
+# file the diff does not touch, lines far from every hunk, or a finding the reviewer itself labels
+# pre-existing — is not this branch's: it is `decline-scope`, backlog for some other branch, never this
+# run's work, no verifier is spent on it, and `sarp-state set-verdict` refuses to turn it into a fix
+# afterwards (only --decided-by user overrides).
 # Reviewers report pre-existing defects they notice next to the diff; the Claude reviewer follows callees
 # into untouched files. Both are real findings and neither is this branch's.
+# ANCESTRY is taken over the cited range, not its first line alone: a range that covers a line this
+# layer changed, or sits next to a line it removed, is this layer's, whatever blame says of line one.
 set -euo pipefail
-[ "${1-}" = "--help" ] && { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+[ "${1-}" = "--help" ] && { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 SARP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE=""; N=""; R=""; COPY="off"
 while [ $# -gt 0 ]; do case "$1" in
@@ -38,9 +43,18 @@ COPY_TEXT='(wording|typo|grammar|\bcopy\b|label text|message text|docstring|comm
 # then only prose a person reads: labels, messages, docs pages, translations.
 if [ "$FLOOR" = P3 ]; then COPY_TEXT='(wording|typo|grammar|\bcopy\b|label text|message text|README|translation|placeholder text|rename .* string)'; fi
 SCOPE_SLACK="${SARP_SCOPE_SLACK:-10}"   # lines of tolerance around a hunk: reviewers anchor on the signature above a changed body
+DEL_SLACK="${SARP_DEL_SLACK:-3}"        # how close to a removed line a citation must sit to count as being about the removal
 
-# The branch's changes as of the reviewed tree: "file<TAB>first<TAB>last" per post-image hunk. Refs are
-# shared by every checkout of the repository, so the run checkout is only a place to run git from.
+# The branch's changes as of the reviewed tree: "file<TAB>first<TAB>last<TAB>kind" per post-image hunk.
+# kind a = lines added or changed; kind d = a pure removal, recorded as the two lines around the gap
+# (a diff that only deletes has no post-image lines, and used to be invisible here: a finding about a
+# removed guard was declined as "not this branch's change"). Refs are shared by every checkout of the
+# repository, so the run checkout is only a place to run git from.
+hunks() { # hunks <from> <to>
+  git -C "$REPO_ROOT" diff -U0 --no-color --diff-filter=ACMR "$1" "$2" \
+    | awk '/^\+\+\+ b\//{f=substr($0,7)} /^@@/{split($3,a,/[+,]/); s=a[2]; n=(a[3]==""?1:a[3]);
+            if(n>0) print f"\t"s"\t"s+n-1"\ta"; else print f"\t"s"\t"s+1"\td"}'
+}
 REPO_ROOT="$(jq -r '.config.repo_root // empty' "$STATE")"; [ -n "$REPO_ROOT" ] || REPO_ROOT="$(git rev-parse --show-toplevel)"
 ROOT_SHA="$(jq -r '.config.stack_root_sha // .config.integration_branch // empty' "$STATE")"
 HEAD_SHA="$(jq -r '.head // empty' "$J")"
@@ -48,15 +62,14 @@ HUNKS=""; SCOPE_ON=0
 if [ -n "$ROOT_SHA" ] && [ -n "$HEAD_SHA" ] && git -C "$REPO_ROOT" rev-parse -q --verify "$ROOT_SHA^{commit}" >/dev/null 2>&1 \
    && git -C "$REPO_ROOT" rev-parse -q --verify "$HEAD_SHA^{commit}" >/dev/null 2>&1; then
   SCOPE_ON=1
-  HUNKS="$(git -C "$REPO_ROOT" diff -U0 --no-color --diff-filter=ACMR "$ROOT_SHA" "$HEAD_SHA" \
-    | awk '/^\+\+\+ b\//{f=substr($0,7)} /^@@/{split($3,a,/[+,]/); s=a[2]; n=(a[3]==""?1:a[3]); if(n>0) print f"\t"s"\t"s+n-1}')"
+  HUNKS="$(hunks "$ROOT_SHA" "$HEAD_SHA")"
 else
   echo "sarp-ingest: scope gate OFF for this round (stack root or reviewed head unresolvable); every finding reaches the later gates" >&2
 fi
 in_scope() { # in_scope <file> <start> <end>  -> 0 when the finding touches lines this branch wrote
   local f="${1#./}" s="$2" e="$3"
   [ "$SCOPE_ON" -eq 1 ] || return 0
-  [ -n "$f" ] || return 0                              # no file cited: nothing to test against; the verifier decides
+  [ -n "$f" ] || return 0                              # no file cited: declined in the loop below, before this is asked
   [ -n "$e" ] && [ "$e" != null ] || e="$s"
   awk -F'\t' -v f="$f" -v s="$s" -v e="$e" -v k="$SCOPE_SLACK" '
     $1==f { if (s=="" || s=="null") { ok=1; exit }
@@ -75,14 +88,37 @@ ADDED="$("$SS" --state "$STATE" add-findings --layer "$N" --round "$R" --from-ro
 # run once here by machine instead of (mostly not) by each verifier.
 if [ "$N" = union ]; then LAYER_BASE="$(jq -r '.union.base // .config.stack_root_sha // empty' "$STATE")"
 else LAYER_BASE="$(jq -r --argjson n "$N" '.layers[] | select(.n==$n) | .base // empty' "$STATE")"; fi
-ancestry() { # ancestry <file> <line> -> this-layer | lower-layer | pre-existing | unknown
-  local f="${1#./}" l="$2" sha
+# This layer's own part of the diff (merge-base of the layer base and the reviewed head .. the head). With no
+# resolvable layer base the whole branch diff stands in, as it does for the union gate.
+LAYER_HUNKS="$HUNKS"
+if [ "$SCOPE_ON" -eq 1 ] && [ -n "$LAYER_BASE" ]; then
+  LB="$(git -C "$REPO_ROOT" merge-base "$LAYER_BASE" "$HEAD_SHA" 2>/dev/null || true)"
+  [ -z "$LB" ] || LAYER_HUNKS="$(hunks "$LB" "$HEAD_SHA" 2>/dev/null || printf '%s' "$HUNKS")"
+fi
+touches() { # touches <hunks> <file> <start> <end> -> 0 when the cited range covers a changed line or sits next to a removal
+  local h="$1" f="${2#./}" s="$3" e="${4-}"
+  [ -n "$h" ] && [ -n "$f" ] && [ -n "$s" ] && [ "$s" != null ] || return 1
+  [ -n "$e" ] && [ "$e" != null ] || e="$s"
+  awk -F'\t' -v f="$f" -v s="$s" -v e="$e" -v k="$DEL_SLACK" '
+    $1==f { if ($4=="d") { if (s-k <= $3 && e+k >= $2) { ok=1; exit } }
+            else if (s+0 <= $3+0 && e+0 >= $2+0) { ok=1; exit } }
+    END { exit ok?0:1 }' <<<"$h"
+}
+ancestry() { # ancestry <file> <line> [<end line>] -> this-layer | lower-layer | pre-existing | unknown
+  local f="${1#./}" l="$2" e="${3-}" sha a
   [ "$SCOPE_ON" -eq 1 ] && [ -n "$f" ] && [ -n "$l" ] && [ "$l" != null ] || { echo unknown; return; }
   sha="$(git -C "$REPO_ROOT" blame -L "$l,$l" --porcelain "$HEAD_SHA" -- "$f" 2>/dev/null | head -1 | cut -d' ' -f1)"
   [ -n "$sha" ] || { echo unknown; return; }
-  if git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$ROOT_SHA" 2>/dev/null; then echo pre-existing
-  elif [ -n "$LAYER_BASE" ] && git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$LAYER_BASE" 2>/dev/null; then echo lower-layer
-  else echo this-layer; fi
+  if git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$ROOT_SHA" 2>/dev/null; then a=pre-existing
+  elif [ -n "$LAYER_BASE" ] && git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$LAYER_BASE" 2>/dev/null; then a=lower-layer
+  else a=this-layer; fi
+  # Blame of the first cited line is not the whole citation: the range may cover a line this layer changed,
+  # or sit next to one it removed (blame cannot see a removal). Then the finding is about the diff.
+  if [ "$a" != this-layer ]; then
+    if touches "$LAYER_HUNKS" "$f" "$l" "$e"; then a=this-layer
+    elif [ "$a" = pre-existing ] && touches "$HUNKS" "$f" "$l" "$e"; then a=lower-layer; fi
+  fi
+  echo "$a"
 }
 
 # verdicts for the mechanical rules; print survivors
@@ -96,8 +132,19 @@ while IFS= read -r f; do
   p="$(jq -r '.priority // "none"' <<<"$f")"; file="$(jq -r '.file // ""' <<<"$f")"
   sl="$(jq -r '.start_line // ""' <<<"$f")"; el="$(jq -r '.end_line // ""' <<<"$f")"
   title="$(jq -r '.title // ""' <<<"$f")"; body="$(jq -r '.body // ""' <<<"$f")"; cross="$(jq -r '.cross_layer // false' <<<"$f")"
+  sev="$(jq -r '(.severity // "") | tostring | ascii_downcase' <<<"$f")"
   # The evidence of the two mechanical scope declines below starts "not this branch's change:" / "pre-existing:".
   # sarp-dismissed keys on those prefixes to keep them out of ai-reviews/ (the next run's diff decides them again).
+  # Only the diff is reviewed: what the reviewer itself calls pre-existing, and what cites no file at all
+  # (nothing ties it to a changed line), is declined like a finding outside the hunks.
+  case "$sev" in pre_existing|pre-existing|preexisting)
+    "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-scope --decided-by policy \
+      --evidence "not this branch's change: the reviewer labelled it pre-existing (severity $sev)" >/dev/null
+    n_scope=$((n_scope+1)); continue ;; esac
+  if [ "$SCOPE_ON" -eq 1 ] && [ -z "$file" ]; then
+    "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-scope --decided-by policy \
+      --evidence "not this branch's change: the finding cites no file, so nothing ties it to the diff ${ROOT_SHA:0:12}..${HEAD_SHA:0:12}" >/dev/null
+    n_scope=$((n_scope+1)); continue; fi
   if ! in_scope "$file" "$sl" "$el"; then
     "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-scope --decided-by policy \
       --evidence "not this branch's change: $file:${sl:-?}-${el:-?} is outside the hunks of ${ROOT_SHA:0:12}..${HEAD_SHA:0:12} (slack $SCOPE_SLACK)" >/dev/null
@@ -106,7 +153,7 @@ while IFS= read -r f; do
     "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-priority --evidence "reviewer label $p" >/dev/null; n_pri=$((n_pri+1)); continue; fi
   if [ "$COPY" != "on" ] && { printf '%s' "$file" | grep -qiE "$COPY_PATH" || printf '%s' "$title" | grep -qiE "$COPY_TEXT"; }; then
     "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-copy --evidence "copy by path/phrase" >/dev/null; n_copy=$((n_copy+1)); continue; fi
-  anc="$(ancestry "$file" "$sl")"
+  anc="$(ancestry "$file" "$sl" "$el")"
   if [ "$anc" = pre-existing ] && [ "$p" != P0 ] && [ "$p" != P1 ]; then   # a P0/P1 the branch exposes on an old line still gets a verifier
     "$SS" --state "$STATE" set-verdict --id "$id" --verdict decline-scope --decided-by policy \
       --evidence "pre-existing: $file:${sl:-?} was last written before the stack root ${ROOT_SHA:0:12} (git blame at ${HEAD_SHA:0:12})" >/dev/null
