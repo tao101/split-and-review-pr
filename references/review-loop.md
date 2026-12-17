@@ -101,10 +101,10 @@ and the verifier answers `duplicate_of: D-…`. Nothing about them is re-verifie
 | # | rule | verdict |
 |---|---|---|
 | 1 | exact or near-verbatim repeat (§3), of this run's entries or of a `D-NNN` dismissal from an earlier run | dropped; `recurrence += 1`; logged `dup-of <id>` on stderr |
-| 2 | **out of scope** — file not in `git diff <stack root>..<reviewed head>`, or cited lines > 10 from every hunk | `decline-scope`, policy |
+| 2 | **not the diff** — no file cited, file not in `git diff <stack root>..<reviewed head>`, cited lines > 10 from every hunk (a pure removal counts as a hunk at the lines around it), or the reviewer's own severity is `pre_existing` | `decline-scope`, policy; final — `set-verdict` refuses `fix`, `fix-later`, `pending` and `needs-human` on it unless `--decided-by user` |
 | 3 | **P3** — from the reviewer's label, or the severity word mapped at ingest (`low`, `trivial`, `nit`…). Only on a `fix:p3` run (`config.fix_priority` `P3`) does P3 go on to the verifier | `decline-priority`, policy |
 | 4 | **copy** — wording, labels, docs prose, comments (path or phrase); off with `copy:on`. On a `fix:p3` run, a code comment or docstring is P3 material, not copy | `decline-copy` |
-| 5 | **ancestry** — `git blame` of the cited line at the reviewed head: reachable from the stack root → `pre-existing`; from the layer base → `lower-layer`; else `this-layer` | `pre-existing` and not P0/P1 → `decline-scope`; `lower-layer` or `cross_layer` → `routed` |
+| 5 | **ancestry** — `git blame` of the first cited line at the reviewed head: reachable from the stack root → `pre-existing`; from the layer base → `lower-layer`; else `this-layer`. A cited range that covers a line the layer changed, or sits within 3 lines of one it removed, is `this-layer` regardless (`lower-layer` when a lower layer made that change) | `pre-existing` and not P0/P1 → `decline-scope`, final like rule 2; `lower-layer` or `cross_layer` → `routed` |
 | 6 | anything else | printed as a survivor: `{id, file, symbol, title, priority, tool, ancestry, reopened, similar, fix_history}` — `fix_history` is what this run already fixed on the same file (`id, title, fix_commit, fix_subject`, newest last) |
 
 A P0/P1 on a pre-existing line still reaches a verifier, because a branch can expose an old defect; the
@@ -136,7 +136,8 @@ the survivor's `similar` list to `FINDING` as `SIMILAR: <id> <verdict> <title>` 
 as `FIX_HISTORY: <id> <fix_commit> <fix_subject> — <title>` lines (`FIX_HISTORY: none` when it is empty).
 The first stdout line is `run: <id>`; keep it — every verdict below cites it. **Join results on `id`
 only.** The verifier's block: `id, verdict (confirmed|refuted|needs-human), priority, claim, file, symbol,
-in_layer_diff (yes|lower-layer|no), intent, evidence, [duplicate_of], [loop_of], [scope_creep]`. Its `evidence` must quote the
+in_layer_diff (yes|lower-layer|no), intent, evidence, [duplicate_of], [loop_of], [scope_creep], [changed_line]`.
+`changed_line` is the diff line that causes the failure; a `confirmed` on `ANCESTRY: pre-existing` or `unknown` without one is `in_layer_diff: no`. Its `evidence` must quote the
 ANCESTRY line or the command that overturned it.
 
 | verifier says | record |
@@ -145,7 +146,7 @@ ANCESTRY line or the command that overturned it.
 | `confirmed`, P2, `in_layer_diff: yes` (P3 as well on a `fix:p3` run) | `--verdict fix-later --agent-run <id>` (the P2 batch; §11) |
 | `confirmed`, P3 by the verifier's rating, on the default floor | a nitpick, not fixed: `--verdict decline-nitpick --agent-run <id>`, evidence the verifier's (`decline-priority` instead when the entry carried no P0–P2 label). On an entry the reviewer labelled P0–P2, the evidence must say why the claimed failure cannot happen; a downgrade that only says "low impact" goes back to a verifier, it is not recorded |
 | `confirmed`, `in_layer_diff: lower-layer` | `--verdict routed`; re-ledger on the owning layer |
-| `confirmed`, `in_layer_diff: no` | `--verdict decline-scope` — the failure would exist with the branch reverted |
+| `confirmed`, `in_layer_diff: no` | `--verdict decline-scope --agent-run <id>` — no line of the diff causes it; the failure would exist with the branch reverted. Ignored at any priority: `set-verdict` refuses `fix` and `fix-later` that cite this verifier run for this id |
 | `refuted` with `duplicate_of:` | `--verdict decline-duplicate --duplicate-of <id>` (a `D-NNN` id from an earlier run is a valid target) |
 | `refuted` with `scope_creep: yes` | `--verdict decline-scope --decided-by verifier --agent-run <id>`, evidence the verifier's: it asks for an addition, and nothing the branch introduced breaks without it |
 | `refuted` with `loop_of:` | `--verdict decline-loop --agent-run <id>`, evidence naming the earlier entry and its fix commit: doing what the finding asks would undo that fix (A→B→A) |

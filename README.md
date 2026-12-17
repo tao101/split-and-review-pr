@@ -29,6 +29,7 @@ This skill moves the whole thing to your machine and gives the loop an end.
 ## How the loop ends
 
 - **Small chunks.** The diff is split by context into layers of 300 to 500 hand-written lines (1,200 at most, and only when a context cannot be split). Reviewers are much better on small diffs.
+- **Only your diff is reviewed.** Every reviewer is told to review the diff and nothing else. A filter then drops any finding that does not point at lines you added, changed or removed: an old bug next to your change, a problem in a file you did not touch, anything the reviewer itself calls pre-existing. The one exception is a P0 or P1 on an old line right next to your change; it goes to the verifier, which has to name the changed line that causes it or the finding is ignored. The scripts refuse to turn an out-of-diff finding into a fix.
 - **Nitpicks are ignored.** P3 and lower is never fixed. The reviewer is told not to report it, and what it reports anyway is dropped.
 - **Nothing is fixed on the reviewer's word.** Every P0, P1 and P2 finding goes to a separate verifier whose job is to refute it. It has to produce a concrete failure scenario or the finding is dismissed.
 - **Scope creep is refused.** "While you're here, also handle…" is not a defect of your change.

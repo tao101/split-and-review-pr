@@ -66,7 +66,11 @@ dismissed findings the next run on the branch reads ([below](#dismissed-findings
 `decline-duplicate` without `--duplicate-of <existing id>`; `fix` / `fix-later` / `decline-invalid` /
 `decline-loop` / `needs-human` without `--agent-run <id>` whose `agents/<id>.out` exists (unless `--decided-by user`, or the
 entry is a gate failure); a `--fixer-out` block missing `id`, `status` or `touched_preexisting`, or whose
-`check:` runs a whole suite. `touched_preexisting: yes` turns the verdict into `blocked`. A `fix` with
+`check:` runs a whole suite; `fix` / `fix-later` / `pending` / `needs-human` on an entry `sarp-ingest`
+dropped at the diff gate (`decline-scope` with evidence starting `not this branch's change:` or
+`pre-existing:`), and `fix` / `fix-later` with an `--agent-run` verifier whose block for that id says
+`in_layer_diff: no` (both unless `--decided-by user`): only the diff is reviewed.
+`touched_preexisting: yes` turns the verdict into `blocked`. A `fix` with
 `--fix-commit` increments the layer's `fix_counts[file]`; `--rewrite` records the file as rewritten; a
 `fix` on a rewritten file parks the layer `needs-human`.
 
