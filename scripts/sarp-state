@@ -21,6 +21,9 @@
 #                   fix / fix-later / decline-invalid / decline-loop / needs-human without --agent-run (unless
 #                   --decided-by user, or the entry is a gate failure); --fixer-out block missing
 #                   id/status/touched_preexisting, or whose check: runs a whole test suite.
+#                   Only the diff is reviewed: fix / fix-later / pending / needs-human on an entry sarp-ingest
+#                   dropped at the diff gate, and fix / fix-later citing a verifier run whose block for
+#                   that id says `in_layer_diff: no`, are refused (unless --decided-by user).
 #   sarp-state --state <file> record-round --layer N|union [--repo-dir <dir>] < round.json   (cap: config.rounds per layer, config.union_rounds for union)
 #         -> refuses: pending findings, duplicate (layer,round), missing round/tree/head/seconds/
 #            all_completed/findings, round above config.rounds (layer becomes capped).
@@ -53,7 +56,7 @@
 set -euo pipefail
 command -v jq >/dev/null || { echo "sarp-state: jq is required" >&2; exit 5; }
 
-usage() { sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'; }
 [ "${1-}" = "--help" ] || [ "${1-}" = "-h" ] && { usage; exit 0; }
 
 STATE=""; CMD=""
@@ -275,6 +278,30 @@ case "$CMD" in
         [ -n "$DECIDED" ] || DECIDED=verifier
       fi ;;
     esac
+    # ONLY THE DIFF IS REVIEWED. Two ways a finding that is not this branch's change used to become work
+    # anyway, both prose rules before: (1) an entry the diff gate dropped (outside the hunks, no branch-changed
+    # line in the citation, labelled pre-existing by the reviewer) was sent to a verifier and fixed after all;
+    # (2) a verifier answered `in_layer_diff: no` and the finding was recorded as a fix regardless.
+    if [ "$DECIDED" != user ] && [ "$ETOOL" != gate ]; then
+      case "$VERDICT" in fix|fix-later|pending|needs-human)
+        EV0="$(jq -r '.evidence // ""' <<<"$E")"
+        if [ "$(jq -r '.verdict // ""' <<<"$E")" = decline-scope ] && printf '%s' "$EV0" | grep -qE "^(not this branch's change:|pre-existing:)"; then
+          die "$ID was dropped by the diff gate (${EV0:0:150}): it is not on lines this branch changed, so it is not reviewed. It stays decline-scope; only --decided-by user overrides"
+        fi ;;
+      esac
+      if { [ "$VERDICT" = fix ] || [ "$VERDICT" = fix-later ]; } && [ -z "$FIXER_OUT" ] && [ -n "$AGENT_RUN" ] && [ -s "$RUN_DIR/agents/$AGENT_RUN.out" ]; then
+        AROLE="$(jq -r '.role // empty' "$RUN_DIR/agents/$AGENT_RUN.meta" 2>/dev/null || true)"; [ -n "$AROLE" ] || AROLE="${AGENT_RUN%%-*}"
+        if [ "$AROLE" = verifier ]; then
+          # the block for THIS id only (one verifier run answers up to four findings); no block found = nothing to enforce
+          ILD="$(awk -v id="$ID" '
+            /^id:/ { v=$0; sub(/^id:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); on=(v==id); next }
+            on && /^in_layer_diff:/ { v=$0; sub(/^in_layer_diff:[[:space:]]*/, "", v); split(v, a, /[^A-Za-z-]/); print tolower(a[1]); exit }' "$RUN_DIR/agents/$AGENT_RUN.out" 2>/dev/null || true)"
+          if [ "$ILD" = no ]; then
+            die "$VERDICT on $ID is refused: verifier run $AGENT_RUN answered in_layer_diff: no for it — the failure is not caused by this branch's diff, so it is not this run's work at any priority. Record it as: set-verdict --id $ID --verdict decline-scope --agent-run $AGENT_RUN --evidence '<the verifier's evidence>' (only --decided-by user overrides)"
+          fi
+        fi
+      fi
+    fi
     TOUCHED="no"; LEFT=""
     [ -n "$FIXER_OUT" ] && [ -z "$DECIDED" ] && [ -n "$AGENT_RUN" ] && DECIDED=verifier
     if [ -n "$FIXER_OUT" ]; then
