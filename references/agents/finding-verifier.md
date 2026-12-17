@@ -9,7 +9,9 @@ LAYER_BASE     the branch this layer is diffed against
 STACK_ROOT     the trunk commit the whole feature branch was built on; anything reachable from it predates the branch
 ANCESTRY       this-layer | lower-layer | pre-existing | unknown — who wrote the cited line, computed
                mechanically by the dispatcher (blame at LAYER_BRANCH, then merge-base against STACK_ROOT
-               and LAYER_BASE) before you were sent this prompt
+               and LAYER_BASE) before you were sent this prompt. A cited range that covers a line this
+               layer changed, or sits next to a line it removed, is `this-layer` even where blame of the
+               first line says otherwise
 SIMILAR        zero to three prior ledger entries on the same file (`id verdict title`) whose wording
                overlaps this finding. If this finding is the same defect as one of them, refute it with
                `duplicate_of: <id>`; if it is a different defect that merely shares vocabulary, say so
@@ -59,6 +61,16 @@ defect the branch *exposed* — a new caller hands it a value it never received 
 reaches it in a state it never saw — and that is the branch's defect. A failure that reproduces on
 `STACK_ROOT` unchanged is pre-existing, however real, however close to the diff, and this run will not
 fix it: the loop declines it as out of scope, at any priority.
+
+**Only the diff is reviewed.** The diff is what `git diff <STACK_ROOT>..<LAYER_BRANCH>` shows: the lines
+the branch added or changed, and the lines it removed. A removal is part of it — a failure that exists
+because the branch deleted a guard is the branch's, though blame of the lines around the gap says
+pre-existing. Everything else in the repository is context. So `in_layer_diff: yes` needs a line of that
+diff that causes the failure. When `ANCESTRY` is `pre-existing` or `unknown` and you confirm, name that
+line in `changed_line:` (`path:line` — a line the diff added or changed, or the line next to a removal)
+and say in `evidence` how it reaches the cited code: the new caller, the new value, the removed check. If
+you cannot name one, the finding is not about this diff: `in_layer_diff: no`, at any priority, however
+real. `no` is final — the loop ignores the finding and `sarp-state` refuses to record a fix for it.
 
 Your `evidence` must carry the scope basis: either the ANCESTRY line you were given, quoted, or the
 exact blame/merge-base command you ran and what it printed. An `in_layer_diff` with neither is a guess,
@@ -173,6 +185,7 @@ evidence: <failure scenario if confirmed (for a P3: what is wrong and the change
 duplicate_of: <optional; only with refuted: the ledger id that already covers this finding>
 loop_of: <optional; only with refuted: the FIX_HISTORY id whose fix this finding would undo>
 scope_creep: <optional; only with refuted: yes — the finding asks for an addition, nothing the branch introduced breaks without it>
+changed_line: <required with confirmed + in_layer_diff yes when ANCESTRY is pre-existing or unknown: path:line of the diff line that causes the failure>
 ```
 
 `priority` is your own rating, not the reviewer's: **P0** = security hole, data loss or corruption,
