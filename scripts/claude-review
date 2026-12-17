@@ -9,9 +9,11 @@
 # The review level is pinned to `medium` and is not tunable. `--level medium` is accepted so an
 # older call site still works; any other value is refused rather than quietly changed.
 #
-# Reviews the checked-out layer against <ref>. Exit 0 = a review completed (with or without
-# findings). 4 = precondition failure. 5 = tool error. Callers gate on .status, never on the
-# exit code alone.
+# Reviews the checked-out layer against <ref>: only the diff <merge-base of ref and HEAD>..HEAD. The
+# prompt names that range, because /code-review picks its own base otherwise (the trunk, when it cannot
+# infer the parent) and then reviews every lower layer and reports pre-existing code as well.
+# Exit 0 = a review completed (with or without findings). 4 = precondition failure. 5 = tool error.
+# Callers gate on .status, never on the exit code alone.
 #
 # Runs the `claude` CLI headless, so it works identically under Claude Code and under Codex.
 set -euo pipefail
@@ -88,7 +90,15 @@ trap 'rm -f "$RAW" "$ERR"' EXIT
 # four consecutive "clean" rounds each in fact carried 3-9 real findings. ReportFindings is now
 # allowed, and the block is demanded in the text as well so the parser never depends on which of
 # the two paths the reviewer takes.
+# ONLY THE DIFF IS REVIEWED. The slash command takes a target branch and no base, so the range is spelled
+# out. Measured 2026-12-17 on a two-layer stack: without this the review ran `git diff main...<layer>`,
+# reported the lower layer's defect and a pre-existing one; sarp-ingest drops those afterwards, but each
+# costs review time and a ledger entry.
+DIFF_BASE="$(git merge-base "$BASE" HEAD 2>/dev/null || git rev-parse --verify --quiet "${BASE}^{commit}")"
 PROMPT="/code-review ${LEVEL} ${LAYER}
+
+Scope of this review: ONLY the diff of this layer, \`git diff ${DIFF_BASE}..HEAD\`. Run that command and review what it shows: the lines it adds or changes and the lines it removes. Do not review any other range (the whole branch against trunk, for instance), whatever the default would be: commits at or below ${DIFF_BASE:0:12} belong to other layers and are reviewed separately.
+The rest of the repository is context to read, never something to report. Report a finding only when a line of that diff introduces or exposes the problem, and put that changed line (for removed code, the line next to the removal) in \"line\". Do not report a problem that already existed before this diff, a problem in a file or line the diff does not touch, or an improvement to code the diff merely sits next to; do not report it labelled as pre-existing either.
 
 After the review, ALWAYS end your reply with every finding as ONE fenced json block:
 \`\`\`json

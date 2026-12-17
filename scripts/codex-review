@@ -131,12 +131,12 @@ if [ -n "$HOME_DIR" ]; then
       if [ "$FLOOR" = P3 ]; then
         echo "- Report P0, P1, P2 and P3 findings, and only in code this diff changed. $PDEF P3 = a real, low-impact problem in the changed code with a concrete fix: a misleading name, dead or duplicated code, a comment that contradicts the code, a needless cost with an obviously cheaper form, an inconsistency with the conventions of the surrounding code, a missing test for a branch this diff added. Do NOT report pure taste (two equivalent idioms, formatting a linter accepts), and never a problem that already existed before this diff."
         echo '- Ignore copy: wording of labels, messages, docstrings, README/docs prose, translations, typos.'
-        echo '- Report ONLY defects this diff introduces or exposes. A pre-existing problem in code the diff does not touch is out of scope even when real: do not report it. Anchor every finding on a changed line.'
+        echo '- Report ONLY defects this diff introduces or exposes. A pre-existing problem in code the diff does not touch is out of scope even when real: do not report it. Anchor every finding on a changed line. A removal is part of the diff: anchor a finding about removed code on the line next to the removal.'
         echo '- Label every finding [P0], [P1], [P2] or [P3]. For P0-P2 give the concrete failure scenario (inputs -> wrong result); for P3 name what is wrong and the change that fixes it. Name the changed line either way.'
       else
         echo "- Report ONLY P0, P1 and P2 findings, and only in code this diff changed. $PDEF Do NOT report P3: style, naming, comments, docs, wording, tests-only suggestions, performance without a measured problem, and never a problem that already existed before this diff."
         echo '- Ignore copy: wording of labels, messages, comments, docstrings, README/docs prose, translations, typos.'
-        echo '- Report ONLY defects this diff introduces or exposes. A pre-existing problem in code the diff does not touch is out of scope even when real: do not report it. Anchor every finding on a changed line.'
+        echo '- Report ONLY defects this diff introduces or exposes. A pre-existing problem in code the diff does not touch is out of scope even when real: do not report it. Anchor every finding on a changed line. A removal is part of the diff: anchor a finding about removed code on the line next to the removal.'
         echo '- Label every finding [P0], [P1] or [P2] and give the concrete failure scenario (inputs -> wrong result), and name the changed line that causes it.'
       fi
       if [ -n "$DECLINED" ] && [ -s "$DECLINED" ]; then
